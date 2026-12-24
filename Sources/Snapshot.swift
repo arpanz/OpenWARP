@@ -65,6 +65,7 @@ enum Snapshot {
             ("no-address", false, false, { m in warpOff(m); m.warpProblem = .noAddress(tried: 16); m.noAddressCount = 1 }),   // W19
             ("no-address-3rd", false, false, { m in warpOff(m); m.phase = .on; m.activePort = 1080; m.warpProblem = .noAddress(tried: 16); m.noAddressCount = 3 }),
             ("reconnect-failed", false, false, { m in warpOff(m); m.warpProblem = .reconnectFailed }),                         // W20
+            ("stopping", false, false, { m in warpOff(m); m.warpActivity = .stopping }),
             ("route", false, false, { m in warpOff(m); m.warpActivity = .route(i: 2, n: Warp.routeTries) }),
             ("route-failed", false, false, { m in warpOff(m); m.warpProblem = .routeFailed }),
             ("not-set-up", false, true, { m in warpOff(m); m.warpProblem = .notSetUp(detail: "Error: Registration Missing. Please accept the terms of service.") }), // W08

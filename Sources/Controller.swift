@@ -42,6 +42,10 @@ final class Controller {
     /// Bumped when a WARP job starts and ends, so a status read from before that doesn't
     /// clear what the job reported.
     private var warpJobSerial = 0
+    /// The running WARP job, if it can be told to stop (not turning WARP off).
+    private var warpJob: WarpJob?
+    /// What WARP is set to (`warpMode`, `warpEndpoint`) was read at least once.
+    private var warpSettingsRead = false
 
     init(model: AppModel) {
         self.model = model
@@ -98,7 +102,19 @@ final class Controller {
     /// Restores everything before the app exits. Blocks until queued work is done.
     func terminate() {
         terminating = true
+        let job = warpJob
+        let leaveOn = job?.leavesOn == true && model.warpActivity != .stopping
+        job?.stop()
         work.sync { shutdownBypass() }
+        guard let job else { return }
+        // A connect or search of ours dies with the app, possibly with WARP set to an address that
+        // doesn't answer. It has been told to stop: give it a moment to put WARP's own address
+        // back, then leave WARP off unless it got through. A connection that is up stays up (WARP
+        // is its own app), and a WARP that was on before the job (`leavesOn`) stays on.
+        _ = job.ended.wait(timeout: .now() + 2)
+        guard Warp.status() != "Connected" else { return }
+        Log.write("quitting during a WARP job: \(leaveOn ? "leaving WARP on" : "turning WARP off")")
+        if leaveOn { _ = Warp.connect() } else { Warp.cmd(["disconnect"]) }
     }
 
     // MARK: On / off
@@ -296,7 +312,8 @@ final class Controller {
 
     /// Probes the test sites through the bypass when it's on, otherwise directly while WARP
     /// is connected in a mode that carries all traffic (then this Mac's traffic goes through
-    /// WARP). Never directly *as well*, nor while WARP is only partly on:
+    /// WARP). Never directly *as well*, nor while WARP is only partly on, or while a job may
+    /// reconnect it:
     /// a blocked hello sent in the clear makes some filters block that server for a while,
     /// which broke the bypass's own probes and real traffic to it.
     func check() {
@@ -546,23 +563,26 @@ final class Controller {
         guard !warpRefreshing else { return }
         warpRefreshing = true
         let serial = warpJobSerial
+        // WARP may not have answered when they were first asked for (it starts with the Mac too).
+        let endpoint = endpoint || !warpSettingsRead
         DispatchQueue.global(qos: .userInitiated).async {
             let (st, info) = Warp.look(settings: endpoint)
             let net = st?.status == "Connecting" ? Warp.localIPv4() : nil
             DispatchQueue.main.async {
                 let m = self.model
                 self.warpRefreshing = false
-                let wasTunnel = m.warpTunnels
+                let wasCheckable = m.checkable
                 let wasConnected = m.warpStatus == "Connected"
                 m.warpStatus = st?.status
                 m.warpStatusReason = st?.reason
                 if let info {
+                    self.warpSettingsRead = info.mode != nil
                     m.warpEndpoint = info.endpoint
                     m.warpMode = info.mode
                 }
                 m.warpLoaded = true
                 // Without the bypass, the checks go through WARP: start over when it comes or goes.
-                if m.warpTunnels != wasTunnel, m.phase != .on { self.resetChecks() }
+                let recheck = m.checkable != wasCheckable
                 if Warp.needsSetup(status: st?.status, reason: st?.reason) { m.hotspotTrip = true }
                 // "WARP is on" after a hotspot trip goes once WARP isn't on (it redials elsewhere),
                 // unless Splitwire may still turn it on again by itself.
@@ -591,11 +611,18 @@ final class Controller {
                 // Connected, so Cloudflare is reachable: the time to get a fresh WARP a WireGuard key.
                 if st?.status == "Connected", !wasConnected, m.warpActivity == nil {
                     DispatchQueue.global(qos: .utility).async {
-                        guard Warp.setupRekeyNeeded() != nil else { return }
+                        let rekey = Warp.setupRekeyNeeded() != nil
                         DispatchQueue.main.async {
-                            self.runWarp(.finishingSetup, user: false) { job in self.rekeyIfFresh(job) }
+                            if rekey {
+                                // Reconnects WARP; the test sites are checked after it.
+                                self.runWarp(.finishingSetup, user: false) { job in self.rekeyIfFresh(job) }
+                            } else if recheck {
+                                self.resetChecks()
+                            }
                         }
                     }
+                } else if recheck {
+                    self.resetChecks()
                 }
             }
         }
@@ -678,11 +705,12 @@ final class Controller {
 
     /// Main, after each status read that no job made stale: WARP is stuck at "Connecting"
     /// (`WarpHeal.due`): search for an address that works, if this network reaches the internet
-    /// at all and WARP's key works with WireGuard. If the search finds nothing, WARP goes back to
-    /// trying by itself, as it was, and no problem is shown.
+    /// at all and WARP is a free one with a WireGuard key. If the search finds nothing, WARP goes
+    /// back to trying by itself, as it was, and no problem is shown. If the user turns WARP off
+    /// meanwhile, in Cloudflare's app say, it stays off.
     func considerHeal(_ status: String?, net: String?, now: Date = Date()) {
         let m = model
-        let blocked = m.warpActivity != nil || warpDownload != nil || m.warpResume.armed || m.needsHotspot
+        let blocked = m.warpActivity != nil || warpDownload != nil || m.warpResume.armed || m.needsHotspot || Warp.fullTunnel(m.warpMode) != true
         guard m.warpHeal.due(status: status, endpoint: m.warpEndpoint, net: net, blocked: blocked, now: now) else { return }
         DispatchQueue.global(qos: .utility).async {
             let link = Link.measure()
@@ -690,16 +718,20 @@ final class Controller {
                 Log.write("WARP is stuck at Connecting, but nothing answers on this network (no internet, or a sign-in page); looking again later")
                 return
             }
-            guard Warp.keyKind() == .wireGuard else {
-                Log.write("WARP is stuck at Connecting, but its key isn't a WireGuard one; leaving it")
+            guard Warp.mayHeal() else {
+                Log.write("WARP is stuck at Connecting, but it is managed or its key isn't a WireGuard one; leaving it")
+                DispatchQueue.main.async { m.warpHeal.tries += 1 }
                 return
             }
+            // Measuring took a moment: it may have come on, or been turned off, meanwhile.
+            guard Warp.status() == "Connecting" else { return }
             DispatchQueue.main.async {
-                // It may have come on, or been turned off, meanwhile.
                 guard m.warpStatus == "Connecting", m.warpActivity == nil, self.warpDownload == nil else { return }
                 Log.write("WARP is stuck at Connecting; looking for an address that works")
-                self.runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), user: false, turnsOn: true) { job in
-                    guard let failure = self.search(job, link: link, justFailed: true) else { return nil }
+                m.warpHeal.tries += 1
+                self.runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), user: false, turnsOn: true, leavesOn: true) { job in
+                    guard let failure = self.search(job, link: link, justFailed: true, yields: true) else { return nil }
+                    if failure == .stopped { return failure }
                     Log.write("no address works on this network now (\(failure)); WARP keeps trying by itself")
                     return Warp.connect()
                 }
@@ -708,13 +740,19 @@ final class Controller {
     }
 
     /// Main. WARP has just been turned on: look whether its route is a slow one, while it is
-    /// already in use. Only if a faster one is likely does WARP reconnect.
-    private func fasterRoute() {
+    /// already in use. Only if a faster one is likely does WARP reconnect. `recheck`: check the
+    /// test sites once WARP stays up; asked for while it reconnects, they would go out in the clear.
+    private func fasterRoute(recheck: Bool) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let slow = Warp.checkRoute() else { return }
+            let slow = Warp.checkRoute()
             DispatchQueue.main.async {
-                self.runWarp(.route(i: 2, n: Warp.routeTries), user: false) { job in
-                    Warp.settleRoute(slow, progress: { i, n in job.progress(.route(i: i, n: n)) })
+                guard let slow else {
+                    if recheck { self.resetChecks() }
+                    return
+                }
+                // (This job's end checks them.)
+                self.runWarp(.route(i: 2, n: Warp.routeTries), user: false, leavesOn: true) { job in
+                    Warp.settleRoute(slow, progress: { i, n in job.progress(.route(i: i, n: n)) }, stop: { job.stopped })
                 }
             }
         }
@@ -801,13 +839,25 @@ final class Controller {
         /// WARP's key (the hotspot card, the blocked download, or the not-set-up card after Turn
         /// WARP on), so a new WireGuard key is kept even if it doesn't connect on this network.
         let trip: Bool
+        /// WARP was on (or trying to be) before the job, which only repairs it: quitting in the
+        /// middle leaves it on.
+        let leavesOn: Bool
         let progress: (WarpActivity) -> Void
+        /// Signalled when the job is over, WARP's address put back (`terminate` waits for it).
+        let ended = DispatchSemaphore(value: 0)
         private let done: () -> Void
         private var confirmed = false
+        private let lock = NSLock()
+        private var _stopped = false
 
-        init(hotspot: Bool, trip: Bool, progress: @escaping (WarpActivity) -> Void, done: @escaping () -> Void) {
+        /// Stop was clicked, or Splitwire is quitting: the job gives up at its next look.
+        var stopped: Bool { lock.lock(); defer { lock.unlock() }; return _stopped }
+        func stop() { lock.lock(); _stopped = true; lock.unlock() }
+
+        init(hotspot: Bool, trip: Bool, leavesOn: Bool, progress: @escaping (WarpActivity) -> Void, done: @escaping () -> Void) {
             self.hotspot = hotspot
             self.trip = trip
+            self.leavesOn = leavesOn
             self.progress = progress
             self.done = done
         }
@@ -857,6 +907,7 @@ final class Controller {
             case .failed(let detail): noKey = detail
             case .rekeyed, .notNeeded: job.confirmSetup()
             }
+            if job.stopped { return .stopped }
             job.progress(.connecting(saved: saved, started: started))
             if let refused = Warp.connect() { return refused }
         } else {
@@ -864,11 +915,12 @@ final class Controller {
             job.progress(.connecting(saved: saved, started: started))
             if setup.settled { job.confirmSetup() }
         }
-        if Warp.waitFirstTry(wireGuard: setup.settled, link: link) {
+        if Warp.waitFirstTry(wireGuard: setup.settled, link: link, stop: { job.stopped }) {
             Log.write("WARP connected \(how) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             if let ep = setup.endpoint { Endpoints.remember(ep) }
             return setup.settled ? nil : self.rekeyIfFresh(job)
         }
+        if job.stopped { return .stopped }
         if let noKey {
             // Without a WireGuard key every endpoint fails the same way.
             Log.write("WARP did not connect and has no WireGuard key; not searching")
@@ -885,15 +937,18 @@ final class Controller {
     /// WireGuard through. If WireGuard then doesn't connect here, puts MASQUE back, unless the
     /// user was sent to a hotspot for this key (`job.trip`). nil if WARP ends connected.
     private func rekeyIfFresh(_ job: WarpJob) -> Warp.Failure? {
+        if job.stopped { return .stopped }
         guard let id = Warp.setupRekeyNeeded() else { return nil }
         job.progress(.finishingSetup)
         let rekeyedFrom = Warp.setupRekey(id, progress: job.progress)
         // The hotspot card waits for exactly this.
         if rekeyedFrom != nil { job.confirmSetup() }
+        if job.stopped { return .stopped }
         if Warp.status() == "Connected" { return nil } // nothing was done after all
         job.progress(.reconnecting)
         if Warp.connect() != nil { return .reconnectFailed }
-        if Warp.waitConnected(30) { Log.write("WARP connected again \(rekeyedFrom != nil ? "over WireGuard" : "as before")"); return nil }
+        if Warp.waitConnected(30, stop: { job.stopped }) { Log.write("WARP connected again \(rekeyedFrom != nil ? "over WireGuard" : "as before")"); return nil }
+        if job.stopped { return .stopped }
         guard let before = rekeyedFrom else { return .reconnectFailed }
         if job.trip {
             // The user was sent to a hotspot for this key, and it's what the blocked network
@@ -912,11 +967,23 @@ final class Controller {
         job.progress(.restoringSettings)
         Warp.undoSetupRekey(before)
         if Warp.connect() != nil { return .reconnectFailed }
-        return Warp.waitConnected(30) ? nil : .reconnectFailed
+        return Warp.waitConnected(30, stop: { job.stopped }) ? nil : .reconnectFailed
     }
 
     func warpFind() {
         runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), turnsOn: true) { job in self.search(job) }
+    }
+
+    /// Stop (the card's button, the menu's "Stop connecting"): stops a connect or search while it
+    /// tries addresses; WARP ends off. Never while WARP's setup is being changed. The user gave
+    /// up: nothing turns WARP on by itself afterwards, and a notice saying it would goes.
+    func warpStopNow() {
+        let m = model
+        guard let a = m.warpActivity, a.stoppable, let job = warpJob else { return }
+        job.stop()
+        m.warpActivity = .stopping
+        disarmResume("the user clicked Stop")
+        m.warpNotice = nil
     }
 
     func warpDisconnect() {
@@ -924,15 +991,17 @@ final class Controller {
     }
 
     /// nil when an endpoint got through, else why not. `link`: this network, if it was measured
-    /// just now; `justFailed`: WARP was on its saved address until now and didn't connect.
-    private func search(_ job: WarpJob, link: Link? = nil, justFailed: Bool = false) -> Warp.Failure? {
+    /// just now; `justFailed`: WARP was on its saved address until now and didn't connect;
+    /// `yields`: ends when someone turns WARP off meanwhile.
+    private func search(_ job: WarpJob, link: Link? = nil, justFailed: Bool = false, yields: Bool = false) -> Warp.Failure? {
         // The search uses WireGuard: without a WireGuard key no endpoint can work.
         if case .failed(let detail) = Warp.ensureWireGuardKey(progress: job.progress) { return .noKey(detail) }
         job.confirmSetup()
+        if job.stopped { return .stopped }
         let started = Date()
-        let found = Warp.findEndpoint(maxTries: Warp.searchTries, link: link, justFailed: justFailed) { p in
+        let found = Warp.findEndpoint(maxTries: Warp.searchTries, link: link, justFailed: justFailed, yields: yields, progress: { p in
             job.progress(.trying(i: p.i, n: p.n, started: started, left: p.left))
-        }
+        }, stop: { job.stopped })
         switch found {
         case .success: return nil
         case .failure(let f): return f
@@ -943,15 +1012,19 @@ final class Controller {
     /// `user`: the user started it (a click), so an earlier notice goes, and Splitwire no longer
     /// turns WARP on by itself. Splitwire's own automatic steps leave both alone. `resume`: an
     /// attempt to turn WARP on again by itself (`WarpResume`). `turnsOn`: the job turns WARP on, so
-    /// after it its route is looked at.
-    private func runWarp(_ start: WarpActivity, user: Bool = true, resume: Bool = false, turnsOn: Bool = false, _ body: @escaping (WarpJob) -> Warp.Failure?) {
-        guard model.warpActivity == nil else { return }
+    /// after it its route is looked at. `leavesOn`: see `WarpJob`.
+    private func runWarp(_ start: WarpActivity, user: Bool = true, resume: Bool = false, turnsOn: Bool = false, leavesOn: Bool = false,
+                         _ body: @escaping (WarpJob) -> Warp.Failure?) {
+        guard model.warpActivity == nil, !terminating else { return }
         let m = model
+        let wasCheckable = m.checkable
         let trip = m.keepsSetupKey // before a click clears the notice and the resume
         if user { disarmResume("the user started a WARP action") }
         m.warpActivity = start
         m.warpProblem = nil
         if user { m.warpNotice = nil }
+        // Checks through WARP stop here: results from a WARP being reconnected say nothing.
+        if m.checkable != wasCheckable { resetChecks() }
         warpJobSerial += 1
         // Main only: "Done" was shown during this job, so its later failure isn't.
         final class Flag { var on = false }
@@ -959,27 +1032,42 @@ final class Controller {
         let job = WarpJob(
             hotspot: m.needsHotspot,
             trip: trip,
-            progress: { a in DispatchQueue.main.async { if m.warpActivity != nil { m.warpActivity = a } } },
+            leavesOn: leavesOn,
+            // "Stopping…" stays until the job ends.
+            progress: { a in DispatchQueue.main.async { if m.warpActivity != nil, m.warpActivity != .stopping { m.warpActivity = a } } },
             done: { DispatchQueue.main.async {
                 doneShown.on = true
                 self.setupDoneShown()
             } })
+        warpJob = start == .turningOff ? nil : job
         DispatchQueue.global(qos: .userInitiated).async {
             let failure = body(job)
+            let stopped = job.stopped
+            if stopped, !self.terminating {
+                // Whatever it got to, WARP ends off, not trying an address that doesn't answer.
+                Log.write("WARP job stopped; " + (Warp.disconnect() ? "disconnected" : "WARP did not confirm the disconnect"))
+            }
             // Read before the job ends, so the card goes straight to how WARP is now.
             let st = Warp.statusAndReason()
+            job.ended.signal()
             DispatchQueue.main.async {
-                let wasTunnel = m.warpTunnels
+                // Stop was clicked after the flag was read: turn WARP off next.
+                let lateStop = job.stopped && !stopped
+                self.warpJob = nil
                 m.warpActivity = nil
                 m.warpStatus = st?.status
                 m.warpStatusReason = st?.reason
-                if m.warpTunnels != wasTunnel, m.phase != .on { self.resetChecks() }
+                let recheck = m.checkable && m.phase != .on
                 self.warpJobSerial += 1
-                self.warpJobEnded(failure, resume: resume, doneShown: doneShown.on)
-                if turnsOn, failure == nil { m.warpHeal.ours = true }
+                self.warpJobEnded(stopped || lateStop ? .stopped : failure, resume: resume, doneShown: doneShown.on)
+                let on = turnsOn && failure == nil && !stopped && !lateStop
+                // Turned off by the user, here or (during a heal) elsewhere.
+                let off = start == .turningOff || stopped || lateStop || failure == .stopped
+                m.warpHeal.ours = on || (m.warpHeal.ours && !off)
+                m.warpHeal.off = off && st?.status != "Disconnected"
                 m.warpHeal.since = nil
-                self.refreshWarp()
-                if turnsOn, failure == nil { self.fasterRoute() }
+                if lateStop { self.runWarp(.turningOff, user: false) { _ in Warp.disconnect(); return nil } } else { self.refreshWarp() }
+                if on { self.fasterRoute(recheck: recheck) } else if recheck { self.resetChecks() }
                 self.recheckHotspot()
             }
         }

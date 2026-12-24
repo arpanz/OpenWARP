@@ -139,7 +139,8 @@ enum WarpGet: Equatable {
     case opened
 }
 
-/// What a WARP job is doing right now. The switch is locked while there is one.
+/// What a WARP job is doing right now. The switch is locked while there is one; Stop ends one
+/// that is `stoppable`.
 enum WarpActivity: Equatable {
     /// The first try (up to `Warp.tryTimeout` s), on the saved address or WARP's own ones.
     case connecting(saved: Bool, started: Date)
@@ -155,6 +156,17 @@ enum WarpActivity: Equatable {
     /// Putting Cloudflare's own setting back when the new one doesn't connect here.
     case restoringSettings
     case turningOff
+    /// Stop was clicked; WARP ends off.
+    case stopping
+
+    /// Stop is offered (and works) only while trying addresses, never while WARP's setup is being
+    /// changed.
+    var stoppable: Bool {
+        switch self {
+        case .connecting, .trying: return true
+        default: return false
+        }
+    }
 }
 
 /// Why WARP isn't on, for the card. Two cases are not here: "isn't responding" comes from
@@ -287,8 +299,8 @@ struct WarpResume: Equatable {
 /// Getting a WARP unstuck that is meant to be on but sits at "Connecting": the network changed, or
 /// began to block the address it is on. WARP alone redials that address for good; Splitwire then
 /// looks for one that works, as the user could with "Try other addresses". Only for a WARP that
-/// Splitwire turned on or gave its address, and not while `WarpResume` is armed (it does the same
-/// job then). In memory only. Same as `heal_tick` in windows/core/src/controller.rs.
+/// Splitwire turned on or gave its address, that is not meant to be off, and not while
+/// `WarpResume` is armed (it does the same job then). In memory only. Same as `heal_tick` in windows/core/src/controller.rs.
 struct WarpHeal: Equatable {
     /// How long WARP must read "Connecting" in a row before a search: the first time, then after
     /// each search that found nothing. (A working address can take more than 14 s on a slow link.)
@@ -296,6 +308,9 @@ struct WarpHeal: Equatable {
 
     /// Splitwire turned WARP on, and it hasn't been turned off since.
     var ours = false
+    /// WARP was to be turned off (the switch, Stop) but didn't say that it is: what reads
+    /// "Connecting" now is what the user wanted gone.
+    var off = false
     /// Since when WARP has read "Connecting", with nothing of ours running.
     var since: Date?
     /// Searches started since WARP was last on, or the network last changed.
@@ -303,21 +318,20 @@ struct WarpHeal: Equatable {
     /// This Mac's address on the network then.
     var net: String?
 
-    /// One status read. True when a search is due. `net`: this Mac's IPv4 address, nil without a
+    /// One status read. True when a search is due (it counts in `tries` once it starts). `net`: this Mac's IPv4 address, nil without a
     /// network. `blocked`: something else comes first (a WARP job, the download, the resume, the
-    /// hotspot card).
+    /// hotspot card), or WARP isn't set to carry all traffic.
     mutating func due(status: String?, endpoint: String?, net: String?, blocked: Bool, now: Date) -> Bool {
         if blocked { since = nil; return false }
         if status == "Connected" { since = nil; tries = 0 }
         if status == "Disconnected" { self = WarpHeal() } // off is off
         // An address of ours: WARP may have been started with it before Splitwire was.
         let mine = ours || endpoint.map(Endpoints.candidates.contains) == true
-        guard status == "Connecting", let net, mine else { since = nil; return false }
+        guard status == "Connecting", let net, mine, !off else { since = nil; return false }
         if net != self.net { self.net = net; since = nil; tries = 0 }
         let from = since ?? now
         since = from
         guard now.timeIntervalSince(from) >= Self.waits[min(tries, Self.waits.count - 1)] else { return false }
-        tries += 1
         since = nil
         return true
     }
@@ -406,7 +420,7 @@ final class AppModel: ObservableObject {
     var warpTunnels: Bool { warpOn && !warpPartly }
     /// WARP's switch position: on while connected, connecting, or a connect job runs.
     var warpWanted: Bool {
-        if let a = warpActivity { return a != .turningOff }
+        if let a = warpActivity { return a != .turningOff && a != .stopping }
         return warpStatus == "Connected" || warpStatus == "Connecting"
     }
     /// A WireGuard key got at setup is kept even when WireGuard doesn't connect on this network:
@@ -416,12 +430,13 @@ final class AppModel: ObservableObject {
     /// still turn WARP on by itself after that trip. A terms status seen by the poll doesn't
     /// count (it can come on any network, and there MASQUE goes back). Read when a WARP job starts.
     var keepsSetupKey: Bool { needsHotspot || sentToHotspot || warpResume.keepsKey }
-    /// The WARP switch (and ⌘T, and the menu item) can be used: locked while a job runs, and
-    /// while WARP doesn't answer.
+    /// The WARP switch (and ⌘T) can be used: locked while a job runs (Stop gives up), and while
+    /// WARP doesn't answer.
     var warpSwitchEnabled: Bool { warpInstalled && warpLoaded && warpActivity == nil && warpStatus != nil }
     /// Test sites are checked through the bypass when it's on, else directly while WARP carries
-    /// all traffic (never in the clear: see `Controller.check`).
-    var checkable: Bool { phase == .on || warpTunnels }
+    /// all traffic, with no job running that may reconnect it (never in the clear: see
+    /// `Controller.check`).
+    var checkable: Bool { phase == .on || (warpTunnels && warpActivity == nil) }
 
     // Intents
     func setOn(_ on: Bool) { controller?.setWanted(on) }
@@ -429,7 +444,11 @@ final class AppModel: ObservableObject {
     func retry() { controller?.setWanted(true) }
     func checkNow() { controller?.check() }
     func setWarp(_ on: Bool) { on ? controller?.warpConnect() : controller?.warpDisconnect() }
-    func toggleWarp() { setWarp(!warpWanted) }
+    /// ⌘T and the menu item: also gives up ("Stop connecting") while Splitwire tries addresses.
+    func toggleWarp() {
+        if let a = warpActivity { if a.stoppable { stopWarp() } } else { setWarp(!warpWanted) }
+    }
+    func stopWarp() { controller?.warpStopNow() }
     func getWarp() { controller?.getWarp() }
     func warpFind() { controller?.warpFind() }
     func openWarp() { controller?.openWarpApp() }
@@ -442,6 +461,7 @@ final class AppModel: ObservableObject {
         case .openWarp: openWarp()
         case .connect: setWarp(true)
         case .find: warpFind()
+        case .stop: stopWarp()
         case .bypassOn: setOn(true)
         case .dismissNotice: dismissNotice()
         }

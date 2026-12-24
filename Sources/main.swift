@@ -128,7 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func showQuickMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        // While Splitwire works on WARP the item is locked (the Mac has no "Stop connecting" yet).
+        // While Splitwire tries addresses the item is "Stop connecting"; during any other work on
+        // WARP it is locked.
         let item = model.warpMenuItem
         let w = NSMenuItem(title: item.title, action: #selector(quickWarp), keyEquivalent: "")
         w.target = self

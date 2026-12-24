@@ -572,7 +572,7 @@ struct PopoverView: View {
                             .toggleStyle(SpringSwitch(large: true))
                             .labelsHidden()
                             .disabled(!m.warpSwitchEnabled)
-                            .help(m.warpActivity != nil ? "Locked while Splitwire works on WARP" : "Turn Cloudflare WARP on or off (⌘T)")
+                            .help(m.warpActivity != nil ? (m.warpActivity!.stoppable ? "Locked while Splitwire connects. To give up, click Stop." : "Locked until Splitwire is done.") : "Turn Cloudflare WARP on or off (⌘T)")
                     }
                 }
                 VStack(alignment: .leading, spacing: 4) {

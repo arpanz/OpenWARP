@@ -17,7 +17,7 @@ struct WarpCard: Equatable {
         /// A success notice (green panel).
         case good
     }
-    enum Action: Equatable { case getWarp, openWarp, connect, find, bypassOn, dismissNotice }
+    enum Action: Equatable { case getWarp, openWarp, connect, find, stop, bypassOn, dismissNotice }
     struct Button: Equatable {
         var title: String
         var action: Action
@@ -107,6 +107,8 @@ extension WarpActivity {
             return ("Finishing WARP's setup…", "Putting WARP's own settings back…", .indeterminate)
         case .turningOff:
             return ("Turning off…", "", nil)
+        case .stopping:
+            return ("Stopping…", "WARP will stay off.", nil)
         }
     }
 
@@ -118,8 +120,14 @@ extension WarpActivity {
         case .trying(let i, let n, _, let left): return "Connecting… Trying other addresses: \(i) of \(n). \(WarpTiming.left(i: i, n: n, left: left))."
         case .finishingSetup: return "Finishing WARP's setup…"
         case .turningOff: return "Turning off…"
+        case .stopping: return "Stopping…"
         default: return text.body
         }
+    }
+
+    /// Gives up, on the cards of a job that can.
+    var stopButton: WarpCard.Button? {
+        stoppable ? .init(title: "Stop", action: .stop, help: "Stop trying addresses. WARP will stay off.") : nil
     }
 }
 
@@ -253,6 +261,7 @@ extension AppModel {
                 c.activity = a.stepLine
                 c.bar = a.text.bar
                 c.primary = nil
+                c.secondary = a.stopButton
                 c.tone = .busy
                 c.symbol = "shield"
             }
@@ -261,7 +270,7 @@ extension AppModel {
 
         if let a = warpActivity {
             let t = a.text
-            return WarpCard(situation: a.situation, title: t.title, body: t.body, bar: t.bar, tone: .busy, symbol: "shield")
+            return WarpCard(situation: a.situation, title: t.title, body: t.body, bar: t.bar, secondary: a.stopButton, tone: .busy, symbol: "shield")
         }
 
         guard warpStatus != nil else {
@@ -367,6 +376,7 @@ extension AppModel {
             case .finishingSetup, .reconnecting, .restoringSettings: warp = "finishing WARP's setup"
             case .route(let i, let n): warp = "WARP finding a faster route (\(i) of \(n))"
             case .turningOff: warp = "WARP turning off"
+            case .stopping: warp = "WARP is stopping"
             default: warp = "WARP connecting"
             }
         }
@@ -393,9 +403,10 @@ extension AppModel {
         if let a = warpActivity {
             switch a {
             case .turningOff: return ("Turning WARP off…", false)
+            case .stopping: return ("Stopping…", false)
             case .finishingSetup, .reconnecting, .restoringSettings: return ("Finishing WARP's setup…", false)
             case .route: return ("Finding a faster route…", false)
-            default: return ("Connecting WARP…", false)
+            case .connecting, .trying: return ("Stop connecting", true)
             }
         }
         return (warpWanted ? "Turn WARP off" : "Turn WARP on", warpSwitchEnabled)
@@ -410,7 +421,7 @@ extension WarpActivity {
         case .trying: return "W12"
         case .finishingSetup, .reconnecting, .restoringSettings: return "W15"
         case .route: return "W11"
-        case .turningOff: return "W14"
+        case .turningOff, .stopping: return "W14"
         }
     }
 }

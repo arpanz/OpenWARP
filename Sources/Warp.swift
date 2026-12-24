@@ -56,6 +56,12 @@ enum Warp {
     /// The least WARP gets over MASQUE (on its own addresses) before a search: it may first have
     /// to fall back from UDP to TCP, which takes it several seconds.
     static let masqueMin: TimeInterval = 12
+    /// The least the first address gets, which worked before (or are WARP's own): WireGuard asks
+    /// again after 5 s when its first packet got lost. In a search a lost packet hardly matters:
+    /// the next address is as good.
+    static let firstMin: TimeInterval = 7
+    /// How long WARP must read turned off, in a connect of ours, to count as turned off by someone.
+    static let offFor: TimeInterval = 0.8
     /// Addresses one search tries: `maxTries`, or fewer if there aren't that many.
     static var searchTries: Int { min(maxTries, Endpoints.candidates.count) }
 
@@ -108,6 +114,13 @@ enum Warp {
             if waiting.contains(where: r.contains) { return .waiting }
             return answered.contains(where: r.contains) ? .answered : .unknown
         }
+    }
+
+    /// "Disconnected" because someone (or Splitwire) turned WARP off. WARP also reads that for a
+    /// moment by itself ("Settings changed").
+    static func turnedOff(_ st: (status: String, reason: String?)?) -> Bool {
+        guard let st, st.status == "Disconnected" else { return false }
+        return st.reason?.range(of: "manual", options: .caseInsensitive) != nil || st.reason == nil
     }
 
     /// `warp-cli -j status` output to (status, reason). A WARP whose setup isn't done may not
@@ -240,6 +253,13 @@ enum Warp {
     static func keyKind() -> KeyKind? {
         let r = cmd(["registration", "show"])
         return r.status == 0 ? keyKind(in: r.out) : nil
+    }
+
+    /// Splitwire may change WARP's address by itself: a free WARP with a WireGuard key. A managed
+    /// one (Zero Trust) is its administrator's.
+    static func mayHeal() -> Bool {
+        let r = cmd(["registration", "show"])
+        return r.status == 0 && isFreeAccount(r.out) && keyKind(in: r.out) == .wireGuard
     }
 
     /// The "WARP tunnel protocol:" of `warp-cli settings`: "WireGuard", "MASQUE".
@@ -423,6 +443,9 @@ enum Warp {
         case noEndpoint(tried: Int)
         /// warp-cli refused to connect; its own words (empty if it said nothing).
         case refused(String)
+        /// Stop was clicked, or WARP was turned off elsewhere while Splitwire was healing it (or
+        /// Splitwire is quitting).
+        case stopped
         /// WARP has a MASQUE key and couldn't get another here: the hotspot card.
         case noKey(String)
         /// WARP didn't come back on after the setup step.
@@ -435,7 +458,7 @@ enum Warp {
             switch self {
             case .noEndpoint(let n): return .noAddress(tried: n)
             case .refused(let out): return Warp.classifyRefusal(out)
-            case .noKey: return nil
+            case .noKey, .stopped: return nil
             case .reconnectFailed: return .reconnectFailed
             case .routeFailed: return .routeFailed
             }
@@ -532,22 +555,38 @@ enum Warp {
         case answered
         /// Not connected, and this WARP doesn't say how far it got.
         case unsure
+        /// `stop()` turned true.
+        case stopped
+        /// Someone else turned WARP off (`yields`).
+        case turnedOff
     }
 
     /// Waits for "Connected": `full` seconds once the address answered, `quick` while it stays
     /// silent. Bound by the clock, not a count of reads: each status read itself takes time.
-    static func wait(quick: () -> TimeInterval, full: TimeInterval = tryTimeout) -> Waited {
+    /// `yields`: Splitwire connects by itself, not for a click. When WARP is turned off meanwhile
+    /// (in Cloudflare's app, say), that is what the user wants, and the wait ends.
+    static func wait(quick: () -> TimeInterval, full: TimeInterval = tryTimeout, yields: Bool = false, stop: () -> Bool) -> Waited {
         let started = Clock.now
         var far = Stage.unknown
+        var offSince: TimeInterval?
         while true {
+            if stop() { return .stopped }
             // The time before the read: a connection that came up while the last status was being
             // read counts (else the caller tears down a tunnel that just worked).
             let waited = Clock.now - started
             let st = statusAndReason()
             if st?.status == "Connected" { return .connected }
-            let stage = Stage.of(st?.reason)
-            if far != .answered, stage != .unknown { far = stage }
+            if turnedOff(st) {
+                let since = offSince ?? waited
+                offSince = since
+                if yields, waited - since >= offFor { return .turnedOff }
+            } else {
+                offSince = nil
+                let stage = Stage.of(st?.reason)
+                if far != .answered, stage != .unknown { far = stage }
+            }
             if waited >= (far == .answered ? full : min(quick(), full)) {
+                if yields, offSince != nil { return .turnedOff }
                 switch far {
                 case .answered: return .answered
                 case .waiting: return .silent
@@ -559,17 +598,17 @@ enum Warp {
     }
 
     /// Waits up to `seconds` for "Connected".
-    static func waitConnected(_ seconds: TimeInterval) -> Bool {
-        wait(quick: { seconds }, full: seconds) == .connected
+    static func waitConnected(_ seconds: TimeInterval, stop: () -> Bool) -> Bool {
+        wait(quick: { seconds }, full: seconds, stop: stop) == .connected
     }
 
     /// The first try of a connect, while `link` is being measured: up to `tryTimeout`, less if the
     /// address stays silent. `wireGuard`: WARP is on WireGuard (else it may take its time to fall
     /// back to another protocol).
-    static func waitFirstTry(wireGuard: Bool, link: Link.Measuring) -> Bool {
-        let least = wireGuard ? 0 : masqueMin
+    static func waitFirstTry(wireGuard: Bool, link: Link.Measuring, stop: () -> Bool) -> Bool {
+        let least = wireGuard ? firstMin : masqueMin
         // Not measured yet: the most, until it is.
-        return wait(quick: { max(link.result?.quick ?? tryTimeout, least) }) == .connected
+        return wait(quick: { max(link.result?.quick ?? tryTimeout, least) }, stop: stop) == .connected
     }
 
     // MARK: The route WARP lands on
@@ -776,7 +815,7 @@ enum Warp {
     /// and straight back to `endpoint` (WARP then takes a new local port), on. nil if WARP
     /// refused to connect, or its endpoint didn't go back (then it stays off: not left on an
     /// address the user didn't choose); else whether it connected.
-    private static func reroll(_ endpoint: String) -> Bool? {
+    private static func reroll(_ endpoint: String, stop: () -> Bool) -> Waited? {
         disconnect()
         cmd(["tunnel", "endpoint", "set", Endpoints.candidates.first { $0 != endpoint } ?? Endpoints.candidates[0]])
         var back: String?
@@ -789,7 +828,7 @@ enum Warp {
             return nil
         }
         if connect() != nil { return nil }
-        return waitConnected(30)
+        return wait(quick: { 30 }, full: 30, yields: true, stop: stop)
     }
 
     /// A route that is worth reconnecting for: what `checkRoute` found, for `settleRoute`.
@@ -841,8 +880,8 @@ enum Warp {
     /// `checkRoute` found a slow (or unproven) route: reroll and look again until `keepRoute`
     /// takes one, at most `routeTries` connects and `routeBudget` in all. The cities seen are
     /// remembered for the next time. `progress(i, n)` before each reconnect. nil when WARP ends
-    /// connected, else `.routeFailed`.
-    static func settleRoute(_ slow: Slow, progress: (Int, Int) -> Void) -> Failure? {
+    /// connected (or was turned off meanwhile), else `.routeFailed`.
+    static func settleRoute(_ slow: Slow, progress: (Int, Int) -> Void, stop: () -> Bool) -> Failure? {
         // Turned off (or changed) since the check: then nothing here turns it on again.
         let (st, endpoint) = both({ Warp.status() }, { endpointOverride() })
         guard st == "Connected", endpoint == slow.endpoint else {
@@ -853,7 +892,7 @@ enum Warp {
         let started = Clock.now
         var kept = false
         var i = 1
-        while i < routeTries, !kept {
+        while i < routeTries, !kept, !stop() {
             if Clock.now - started > routeBudget {
                 Log.write("WARP route: out of time after \(i) connects")
                 break
@@ -864,8 +903,14 @@ enum Warp {
             // rather than leaving WARP off.
             var up = false
             for _ in 0..<2 where !up {
-                guard let connected = reroll(slow.endpoint) else { return .routeFailed }
-                up = connected
+                guard let waited = reroll(slow.endpoint, stop: stop) else { return .routeFailed }
+                if waited == .stopped { return .stopped }
+                if waited == .turnedOff {
+                    Log.write("WARP route: WARP was turned off meanwhile; leaving it off")
+                    seen.save()
+                    return nil
+                }
+                up = waited == .connected
                 if !up { Log.write("WARP route: reconnect \(i) did not come up; once more") }
             }
             guard up else { return .routeFailed }
@@ -904,11 +949,12 @@ enum Warp {
     /// and the full `tryTimeout` once it answers. If none connects, the best few get the full time.
     ///
     /// `link`: this network, if it was measured already. `justFailed`: WARP was on its saved
-    /// address a moment ago and didn't connect, so that one isn't tried first again. `progress`
-    /// is called (on the calling thread) before each try. Same as `find_endpoint` in
-    /// windows/core/src/warp.rs.
-    static func findEndpoint(maxTries: Int = Warp.maxTries, link: Link? = nil, justFailed: Bool = false,
-                             progress: (SearchStep) -> Void) -> Result<String, Failure> {
+    /// address a moment ago and didn't connect, so that one isn't tried first again. `yields`:
+    /// nobody asked for this search, so it ends when someone turns WARP off meanwhile. `progress`
+    /// is called (on the calling thread) before each try; once `stop()` is true the search ends as
+    /// if nothing worked. Same as `find_endpoint` in windows/core/src/warp.rs.
+    static func findEndpoint(maxTries: Int = Warp.maxTries, link: Link? = nil, justFailed: Bool = false, yields: Bool = false,
+                             progress: (SearchStep) -> Void, stop: () -> Bool) -> Result<String, Failure> {
         // Put back afterwards if nothing better is found: an endpoint that worked before may just
         // have been slow this time, and without it the next connect starts on WARP's own
         // addresses, which a network like this blocks.
@@ -927,8 +973,9 @@ enum Warp {
 
         var tried = 0
         var allSilent = true // as far as WARP says
-        var refusal: Failure?
+        var end: Failure?
         for (i, (ep, patience)) in tries.enumerated() {
+            if stop() { break }
             if i == order.count { Log.write("no address connected; the best ones get more time") }
             // On a fast network where WARP says that no address answered, more time hardly helps:
             // one address gets it, to be sure, not all of them.
@@ -943,16 +990,22 @@ enum Warp {
             let r = cmd(["connect"])
             if r.status != 0 {
                 // WARP itself refused (not set up, or another problem): no endpoint will help.
-                refusal = refused(r.out)
+                end = refused(r.out)
                 break
             }
             let started = Clock.now
-            let waited = wait(quick: { patience })
+            let waited = wait(quick: { patience }, yields: yields, stop: stop)
             let took = String(format: "%.1f", Clock.now - tryStarted)
             if waited == .connected {
                 Log.write("WARP connected via \(ep) after \(String(format: "%.1f", Clock.now - started)) s (try took \(took) s)")
                 Endpoints.remember(ep)
                 return .success(ep)
+            }
+            if waited == .stopped { break }
+            if waited == .turnedOff {
+                Log.write("WARP was turned off during the search; leaving it off")
+                end = .stopped
+                break
             }
             if waited != .silent { allSilent = false }
             Log.write("WARP endpoint \(ep) did not connect: \(waited) (try took \(took) s)")
@@ -964,6 +1017,6 @@ enum Warp {
         } else {
             cmd(["tunnel", "endpoint", "reset"])
         }
-        return .failure(refusal ?? .noEndpoint(tried: tried))
+        return .failure(end ?? (stop() ? .stopped : .noEndpoint(tried: tried)))
     }
 }

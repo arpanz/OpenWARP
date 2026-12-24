@@ -51,7 +51,8 @@ func run(_ path: String, _ args: [String], limit: TimeInterval = 120) -> (status
     let done = DispatchSemaphore(value: 0)
     p.terminationHandler = { _ in done.signal() }
     do { try p.run() } catch { return (-1, "\(error)") }
-    let killer = DispatchWorkItem { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+    // Weak: the queue keeps this block until the limit, also when it is cancelled.
+    let killer = DispatchWorkItem { [weak p] in if let p, p.isRunning { kill(p.processIdentifier, SIGKILL) } }
     let started = Clock.now
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limit, execute: killer)
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
