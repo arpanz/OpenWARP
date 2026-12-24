@@ -409,7 +409,7 @@ gh attestation verify Splitwire-windows-x64.zip -R arpanz/Splitwire
 | Restoring | Saved before any change; put back on Turn Off, Quit, ByeDPI exiting, logout, next launch after a crash | Same, including sign-out and shutdown. ciadpi dies with the app (Job Object) |
 | Open at Login | Login Items | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Splitwire` |
 | Cloudflare WARP | `warp-cli` | Same, `warp-cli.exe` from the WARP client |
-| While Splitwire connects WARP | The switch is locked until it's done | The switch is locked; **Stop** (or *Stop connecting* in the tray menu) gives up |
+| While Splitwire connects WARP | The switch is locked; **Stop** (or *Stop connecting* in the menu bar menu) gives up | The switch is locked; **Stop** (or *Stop connecting* in the tray menu) gives up |
 | Picture guide (**Help**) | `Start here (Mac).png` inside the app | `Start here.png` next to `Splitwire.exe` |
 | Settings | `defaults` domain `io.github.arpanz.splitwire` | `%APPDATA%\Splitwire\` (`settings.json`, and `owned.json` while your old settings are saved) |
 | Log | `~/Library/Logs/Splitwire.log` | `%LOCALAPPDATA%\Splitwire\Splitwire.log` |
@@ -603,7 +603,7 @@ backup:**
 
 | Part | What it does |
 |---|---|
-| **WARP** (top card, ⌘T) | Cloudflare WARP's state and the main switch: on connects WARP (with the saved endpoint, or searching for one), off disconnects it. While Splitwire works on WARP the switch is locked and the card shows what it's doing ("Trying other addresses: 3 of 16. Up to 3 minutes left."). If WARP sits at *Connecting* on its own, Splitwire looks for another address after 25 seconds; **Try other addresses** starts that at once. Without the WARP client, **Get Cloudflare WARP** downloads Cloudflare's installer, checks it is signed by Cloudflare, and opens it (if the download fails, it says to try on a phone's hotspot). See [Cloudflare WARP](#cloudflare-warp) |
+| **WARP** (top card, ⌘T) | Cloudflare WARP's state and the main switch: on connects WARP (with the saved endpoint, or searching for one), off disconnects it. While Splitwire works on WARP the switch is locked and the card shows what it's doing ("Trying other addresses: 3 of 16. Up to 3 minutes left."); **Stop** gives up. If WARP sits at *Connecting* on its own, Splitwire looks for another address after 25 seconds; **Try other addresses** starts that at once. Without the WARP client, **Get Cloudflare WARP** downloads Cloudflare's installer, checks it is signed by Cloudflare, and opens it (if the download fails, it says to try on a phone's hotspot). See [Cloudflare WARP](#cloudflare-warp) |
 | **Bypass** (⌘B) | The ByeDPI bypass and its own switch: starts ByeDPI and points macOS at it, or puts everything back |
 | **Test sites** | Collapsed to a summary ("5 of 6 open"); click to see each site, Open or Blocked (hover over it for the reason), and when they were last checked. They're checked through the bypass when it's on, otherwise through WARP. ↻ (⌘R) checks now |
 | **Help** | Opens the picture guide, `Start here (Mac).png` from inside the app, in your image viewer |
@@ -661,8 +661,9 @@ blocked, and WARP connected over WireGuard when forced to `188.114.97.1:854` or
   of searching, with WARP's own words under *What does this mean?*.
 - **How long an address gets.** An open address answers in one round trip, so Splitwire measures
   the network's round trip (a few TCP connects to Cloudflare) and gives a silent address between
-  5 s (a fast network) and 18 s (a very slow one). Once WARP reports that the address has answered,
-  it always gets the full 18 s to finish.
+  5 s (a fast network) and 18 s (a very slow one). The first address gets at least 7 s: WireGuard
+  asks again after 5 s when its first packet got lost. Once WARP reports that the address has
+  answered, it always gets the full 18 s to finish.
 - **The search** sets WireGuard and tries up to 16 candidate `IP:port` pairs with
   `warp-cli tunnel endpoint set`, and keeps the first that connects. Addresses that worked before
   come first. Then each try changes both the address and the port, so the 16 tries cover 16 ports;
@@ -670,7 +671,7 @@ blocked, and WARP connected over WireGuard when forced to `188.114.97.1:854` or
   likely ones get a second, longer try. The panel shows "Trying other addresses: *i* of *n*. Up to
   *N* minutes left." With the first try, that's up to about 5 minutes. The
   override lives in WARP's own settings, so the WARP app's switch works too afterwards. If none
-  connects, or you click **Stop** (Windows: the panel or the tray menu), it puts back the override
+  connects, or you click **Stop** (in the panel or the menu), it puts back the override
   it started with (an address that worked before may just have been slow this time), or removes
   it if there was none, and tells you. Each try's time is in the log. On Windows
   the search also stops early if WARP's own log shows it dialing MASQUE on two tries in a row
@@ -679,8 +680,9 @@ blocked, and WARP connected over WireGuard when forced to `188.114.97.1:854` or
   turned on (or gave its address) sits at *Connecting* for 25 s, for example on another network,
   Splitwire runs the search by itself. If nothing works, it puts WARP back as it was and looks
   again after 2, 5 and then every 15 minutes. It does nothing when WARP is off, when the network
-  reaches nothing at all, or for a WARP that isn't Splitwire's. **Try other addresses** on the
-  card runs the search at once.
+  reaches nothing at all, for a WARP that isn't Splitwire's, or for one that an organization
+  manages (Zero Trust). If you turn WARP off during this search, with **Stop** or in Cloudflare's
+  app, it stays off. **Try other addresses** on the card runs the search at once.
 - **The route.** Some networks spread traffic over more than one upstream link, chosen from
   each connection's addresses and ports, so WARP can land in a different Cloudflare city
   depending on its local port. On the network this was built on, it was Singapore (about 85 ms
