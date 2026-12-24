@@ -56,11 +56,14 @@ pub fn parse_hosts(text: &str) -> Vec<String> {
 }
 
 /// Maps curl's exit code (and its `%{http_code}` output) to a verdict: any HTTP answer =
-/// pass; reset/timeout after the TLS hello = blocked; DNS or TCP failure = unreachable (an
-/// IP block or no network, which splitting can't fix).
+/// pass (also when the rest of it then took too long, on a slow link); reset/timeout after the
+/// TLS hello = blocked; DNS or TCP failure = unreachable (an IP block or no network, which
+/// splitting can't fix).
 fn classify(host: &str, code: i32, out: &str) -> SiteResult {
+    let answered = out.trim().parse::<u32>().is_ok_and(|http| http >= 100);
     let (verdict, detail) = match code {
         0 => (Verdict::Pass, format!("HTTP {}", out.trim())),
+        28 if answered => (Verdict::Pass, format!("HTTP {} (slow)", out.trim())),
         35 | 56 => (Verdict::Blocked, "connection reset after the TLS hello".to_string()),
         28 => (Verdict::Blocked, "no answer (timed out)".to_string()),
         52 => (Verdict::Blocked, "empty reply".to_string()),
@@ -73,8 +76,17 @@ fn classify(host: &str, code: i32, out: &str) -> SiteResult {
     SiteResult { host: host.to_string(), verdict, detail }
 }
 
-/// Opens https://host/ through 127.0.0.1:socks (curl --socks5-hostname) or directly.
+/// Opens https://host/ through 127.0.0.1:socks (curl --socks5-hostname) or directly. Only its
+/// headers are asked for (HEAD): that is all the verdict needs, and on a slow link the whole
+/// front page of six sites at once is a lot. A server that drops HEAD requests gets a GET.
 pub fn probe(host: &str, socks: Option<u16>) -> SiteResult {
+    let (code, out) = open_site(host, socks, true);
+    let (code, out) = if code == 52 { open_site(host, socks, false) } else { (code, out) };
+    classify(host, code, &out)
+}
+
+/// curl's (exit code, HTTP status) for https://host/.
+fn open_site(host: &str, socks: Option<u16>, head: bool) -> (i32, String) {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut args: Vec<String> = ["-s", "-o", null, "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", "10"]
         .iter()
@@ -85,14 +97,16 @@ pub fn probe(host: &str, socks: Option<u16>) -> SiteResult {
         // CRL servers), which would read as a block.
         args.push("--ssl-no-revoke".into());
     }
+    if head {
+        args.push("--head".into());
+    }
     if let Some(p) = socks {
         args.push("--socks5-hostname".into());
         args.push(format!("127.0.0.1:{p}"));
     }
     args.push(format!("https://{host}/"));
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let (code, out) = crate::run_hidden(curl(), &refs);
-    classify(host, code, &out)
+    crate::run_hidden(curl(), &refs)
 }
 
 /// All hosts in parallel (threads), input order kept.
@@ -170,7 +184,9 @@ mod tests {
 
     #[test]
     fn exit_codes() {
-        let v = |c: i32| classify("h.com", c, "200").verdict;
+        let v = |c: i32| classify("h.com", c, if c == 0 { "200" } else { "000" }).verdict;
+        // Timed out before an answer, and in the middle of one.
+        assert_eq!(classify("h.com", 28, "200"), SiteResult { host: "h.com".into(), verdict: Verdict::Pass, detail: "HTTP 200 (slow)".into() });
         assert_eq!(classify("h.com", 0, "301\n").detail, "HTTP 301");
         assert_eq!(v(0), Verdict::Pass);
         assert_eq!(v(60), Verdict::Pass);

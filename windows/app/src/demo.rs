@@ -225,7 +225,7 @@ fn sample(name: &str) -> State {
         "refused" => s.warp.problem = Some(Problem::Refused { detail: Some("warp-cli connect failed.".into()) }),
         "warp-setup" => { warp_on(&mut s); s.warp.job = Some(WarpJob::Setup); s.warp.activity = act(Step::FinishingSetup); }
         "warp-reconnecting" => job(&mut s, WarpJob::Connect, Step::Reconnecting),
-        "warp-route" => job(&mut s, WarpJob::Connect, Step::Route { i: 2, n: splitwire_core::warp::ROUTE_TRIES }),
+        "warp-route" => job(&mut s, WarpJob::Route, Step::Route { i: 2, n: splitwire_core::warp::ROUTE_TRIES }),
         "warp-restoring" => job(&mut s, WarpJob::Setup, Step::RestoringSettings),
         "hotspot" => hotspot(&mut s, 1),
         "hotspot-again" => hotspot(&mut s, 3),
@@ -578,8 +578,8 @@ mod tests {
         let v = serde_json::to_value(sample("warp-trying")).unwrap();
         assert_eq!(v["warp"]["activity"]["kind"], "trying");
         assert_eq!(v["warp"]["activity"]["i"], 3);
-        assert_eq!(v["warp"]["activity"]["left_s"], 308);
-        assert_eq!(v["warp"]["connect_s"], 374);
+        assert_eq!(v["warp"]["activity"]["left_s"], 228);
+        assert_eq!(v["warp"]["connect_s"], 272);
         assert_eq!(serde_json::to_value(sample("no-address")).unwrap()["warp"]["problem"]["kind"], "no_address");
         assert_eq!(serde_json::to_value(sample("setup-done")).unwrap()["warp"]["notice"], "setup_done");
     }

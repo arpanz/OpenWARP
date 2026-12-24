@@ -310,6 +310,7 @@ fn warp_menu(s: &State) -> (&'static str, bool) {
     match warp_step(s) {
         Some(Step::Stopping) => ("Stopping…", false),
         Some(Step::TurningOff) => ("Turning off…", false),
+        Some(Step::Route { .. }) => ("Looking for a faster route…", false),
         Some(step) if step.stoppable() => ("Stop connecting", true),
         Some(_) => ("Finishing WARP's setup…", false),
         None if warp_on(s) => ("Turn WARP off", true),
@@ -370,6 +371,7 @@ fn tray_look(s: &State) -> (&'static str, String) {
             Some(Step::TurningOff) => "WARP is turning off".to_string(),
             Some(Step::Trying { i, n, .. }) if i > 0 => format!("WARP connecting (address {i} of {n})"),
             Some(Step::Connecting { .. } | Step::Trying { .. }) => "WARP connecting".to_string(),
+            Some(Step::Route { .. }) => "WARP is looking for a faster route".to_string(),
             Some(_) => "finishing WARP's setup".to_string(),
             // In the panel's order: not responding, then WARP's own setup, then the hotspot step.
             None if w.loaded && w.status.is_none() => "WARP isn't responding".to_string(),

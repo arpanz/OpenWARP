@@ -49,7 +49,7 @@ function warpOn(s) {
   return w.status === "Connected" || w.status === "Connecting";
 }
 
-// ---------- Time, from the backend's numbers (18 s per try plus about 4 s around it, up to 16 addresses) ----------
+// ---------- Time, from the backend's numbers (they follow how slow this network is) ----------
 
 const minutes = (sec) => Math.max(1, Math.ceil(sec / 60));
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -72,7 +72,7 @@ function activityText(a) {
       return "A one-time step so WARP also works on networks that block it. It can take up to a minute, and WARP may turn off and on.";
     case "reconnecting": return "Turning WARP back on…";
     case "route":
-      return `WARP is on. Checking for a faster route: ${a.i} of ${a.n}. A few seconds each.`;
+      return `WARP works. Splitwire reconnects it to find a faster route: ${a.i} of up to ${a.n}. A second or two each.`;
     case "restoring_settings": return "Putting WARP's own settings back…";
     default: return "";
   }
@@ -85,7 +85,7 @@ function activityLine(a) {
     case "trying": return a.i === 0 ? "Looking for an address that works…" : `Connecting… Trying other addresses: ${a.i} of ${a.n}. ${left(a.left_s)}`;
     case "finishing_setup": return "Finishing WARP's setup…";
     case "reconnecting": return "Turning WARP back on…";
-    case "route": return `Checking for a faster route: ${a.i} of ${a.n}…`;
+    case "route": return `Looking for a faster route: ${a.i} of up to ${a.n}…`;
     case "restoring_settings": return "Putting WARP's own settings back…";
     case "stopping": return "Stopping…";
     default: return "";
@@ -184,7 +184,8 @@ function warpView(s) {
 
   if (a) {
     const setup = SETUP_STEPS.has(a.kind);
-    return { orb: "busy", icon: ICON.cloud, head: setup ? "Finishing WARP's setup…" : "Connecting…",
+    const head = setup ? "Finishing WARP's setup…" : a.kind === "route" ? "Looking for a faster route…" : "Connecting…";
+    return { orb: "busy", icon: ICON.cloud, head,
       sub: activityText(a), sw: jobSwitch(), live };
   }
 
@@ -213,7 +214,7 @@ function warpView(s) {
   }
   if (st === "Connecting") {
     return { orb: "busy", icon: ICON.cloud, head: "WARP is trying to connect",
-      sub: "If it isn't on within a minute, turn WARP off and on here. Splitwire then tries other addresses.",
+      sub: "If it doesn't get through soon, Splitwire looks for another address by itself. You can also start that now.",
       sw: sw(true, false), live: { bar: "moving", stop: false, text: "" },
       card: { buttons: [{ id: "warp-find", title: "Try other addresses", link: true,
         tip: `Looks for an address this network lets through. Up to ${plural(minutes(w.search_s), "minute")}.` }] } };

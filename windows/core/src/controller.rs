@@ -23,6 +23,7 @@
 //! full `State` snapshot (from whichever thread changed it).
 
 use serde::Serialize;
+use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +39,8 @@ use crate::proxy::{self, ConnSettings, PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIR
 use crate::settings::{self, Settings, DEFAULT_FLAGS, PAC_PORT, SOCKS_PORT};
 use crate::update::{self, AppUpdate};
 use crate::warp::{KeyStep, SearchEnd};
-use crate::{autostart, warp};
+use crate::link::{self, Link};
+use crate::{autostart, endpoints, warp};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "kind", content = "message", rename_all = "lowercase")]
@@ -54,6 +56,8 @@ pub enum WarpJob {
     /// Finishing WARP's setup on its own, the first time it is seen connected (not started by
     /// the user).
     Setup,
+    /// WARP is on, on a slow route: reconnecting it for a faster one (not started by the user).
+    Route,
 }
 
 /// What a WARP job is doing now. JSON: `{"kind": "trying", "i": 3, "n": 16, "left_s": 308}`.
@@ -85,6 +89,8 @@ impl Step {
         Step::Connecting { saved, max_s: connect_seconds(search_size()) }
     }
 
+    /// Before a search has measured the network: `left_s` is an estimate. (Its later steps come
+    /// with the real numbers, `warp::Progress`.)
     pub fn trying(i: usize, n: usize) -> Step {
         Step::Trying { i, n, left_s: seconds_left(i, n) }
     }
@@ -112,27 +118,20 @@ impl Activity {
 
 /// Addresses a search tries.
 pub fn search_size() -> usize {
-    warp::MAX_TRIES.min(warp::candidates().len())
+    warp::MAX_TRIES.min(endpoints::candidates().len())
 }
 
-/// What a try costs on top of its `warp::TRY_SECONDS` wait: turning WARP off first, setting
-/// the address, a handful of warp-cli runs. A guess; the log has each try's real seconds.
-pub const TRY_OVERHEAD_S: u64 = 4;
-
-/// The most one try takes, for the time estimates (18 + 4 = 22 s).
-fn per_try_seconds() -> u64 {
-    u64::from(warp::TRY_SECONDS) + TRY_OVERHEAD_S
-}
-
-/// The most a connect can take: the first try, then a search of `n` addresses.
+/// About the most a connect takes: the first try, then a search of `n` addresses. About: on a
+/// slow link an address gets more time (`Link::quick`), on a fast one it gets less.
 pub fn connect_seconds(n: usize) -> u64 {
-    per_try_seconds() * (1 + n as u64)
+    let first = Duration::from_secs(u64::from(warp::TRY_SECONDS)) + warp::TRY_OVERHEAD;
+    first.as_secs() + seconds_left(0, n)
 }
 
-/// The most the rest of a search can take while it tries address `i` of `n` (`i` 0: before
-/// the first).
+/// About the most the rest of a search takes while it tries address `i` of `n` (`i` 0: before
+/// the first), on a network that isn't measured yet.
 pub fn seconds_left(i: usize, n: usize) -> u64 {
-    per_try_seconds() * (n + 1).saturating_sub(i.max(1)) as u64
+    warp::time_left(i, n, warp::PATIENT_TRIES, link::QUICK_UNKNOWN).as_secs()
 }
 
 /// Why the last WARP action didn't work, for the panel's card. JSON: `{"kind": "no_address",
@@ -334,6 +333,14 @@ const RESUME_TRIES: u8 = 2;
 const RESUME_AFTER: Duration = Duration::from_secs(30);
 /// How long after the setup the automatic search stays armed.
 const RESUME_FOR: Duration = Duration::from_secs(60 * 60);
+/// How long WARP must read Connecting in a row before Splitwire looks for another address by
+/// itself (`Model::heal_tick`): the first time, then after each search that found none.
+const HEAL_AFTER: [Duration; 4] = [
+    Duration::from_secs(25), // a working address can take more than 14 s on a slow link
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+];
 
 /// What a set of check results is valid for. Any change means new results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,6 +538,21 @@ struct Model {
     /// install shows one on any network). Only then is a new WireGuard key that doesn't connect
     /// here kept, rather than going back to MASQUE.
     sent_to_hotspot: bool,
+    heal: Heal,
+}
+
+/// WARP is meant to be on, but stuck at Connecting: the network changed, or began to block the
+/// address it is on (`Model::heal_tick`). In memory only.
+#[derive(Default)]
+struct Heal {
+    /// Splitwire turned WARP on, and it hasn't been turned off since.
+    ours: bool,
+    /// Since when WARP has read Connecting, with nothing of ours running.
+    since: Option<Instant>,
+    /// Searches started since WARP was last on, or the network last changed.
+    tries: usize,
+    /// This PC's address on the network then.
+    net: Option<IpAddr>,
 }
 
 impl Model {
@@ -659,6 +681,45 @@ impl Model {
     }
 }
 
+impl Model {
+    /// On each status read (`net`: this PC's IPv4 address, None without a network): true when
+    /// WARP is stuck at Connecting and Splitwire should look for an address that works, as the
+    /// user could with "Try other addresses". WARP alone never does: it redials the address it
+    /// is on for good. Only for a WARP that Splitwire turned on or gave its address, with nothing
+    /// of ours running, and not while the search after the hotspot setup is armed (`resume_tick`
+    /// does the same job then). Waits longer after each search that found nothing; starts over
+    /// once WARP is on, or on another network.
+    fn heal_tick(&mut self, now: Instant, net: Option<IpAddr>) -> bool {
+        let w = &self.state.warp;
+        let status = w.status.as_deref();
+        if w.activity.is_some() || w.job.is_some() || w.get != GetWarp::Idle {
+            self.heal.since = None;
+            return false;
+        }
+        match status {
+            Some("Connected") => (self.heal.since, self.heal.tries) = (None, 0),
+            Some("Disconnected") => self.heal = Heal::default(), // off is off
+            _ => {}
+        }
+        // An address of ours: WARP may have been started with it before Splitwire was.
+        let ours = self.heal.ours || w.endpoint.as_ref().is_some_and(|ep| endpoints::candidates().contains(ep));
+        if status != Some("Connecting") || net.is_none() || !ours || self.resume_left > 0 || w.needs_hotspot || !w.full_tunnel {
+            self.heal.since = None;
+            return false;
+        }
+        if net != self.heal.net {
+            (self.heal.net, self.heal.since, self.heal.tries) = (net, None, 0);
+        }
+        let since = *self.heal.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < HEAL_AFTER[self.heal.tries.min(HEAL_AFTER.len() - 1)] {
+            return false;
+        }
+        self.heal.tries += 1;
+        self.heal.since = None;
+        true
+    }
+}
+
 /// Who started a WARP job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum By {
@@ -670,6 +731,8 @@ enum By {
     Splitwire,
     /// Splitwire's automatic search after the one-time hotspot setup (`Model::resume_tick`).
     Resume,
+    /// Splitwire's automatic search for a WARP stuck at Connecting (`Model::heal_tick`).
+    Heal,
 }
 
 enum Job {
@@ -973,15 +1036,20 @@ impl Shared {
         }
         let sh = self.clone();
         let spawned = std::thread::Builder::new().name("splitwire-warp-status".into()).spawn(move || {
-            let read = catch_unwind(|| (warp::status(), if endpoint { Some(warp::settings()) } else { None }));
+            let read = catch_unwind(|| warp::look(endpoint));
+            // Only looked at while WARP is trying to connect (`heal_tick`).
+            let connecting = matches!(&read, Ok((Some(status), _)) if status == "Connecting");
+            let net = if connecting { catch_unwind(warp::local_ipv4).ok().flatten() } else { None };
             // Only tell the UI when something changed: this runs every few seconds.
-            let (changed, again, kick, newly_connected, resume) = {
+            let (changed, again, kick, newly_connected, resume, heal) = {
                 let mut m = lock(&sh.model);
                 let before = m.state.warp.clone();
                 m.warp_refreshing = false;
                 if let Ok((status, settings)) = read {
+                    let answered = status.is_some();
                     m.state.warp.status = status;
-                    if let Some((ep, mode)) = settings {
+                    // With no answer, the settings are as they were, not empty.
+                    if let Some((ep, mode)) = settings.filter(|_| answered) {
                         m.state.warp.full_tunnel = warp::full_tunnel(mode.as_deref());
                         m.state.warp.endpoint = ep;
                         m.state.warp.mode = mode;
@@ -1006,11 +1074,12 @@ impl Shared {
                     m.state.warp.problem = None;
                 }
                 let resume = m.resume_tick(Instant::now());
+                let heal = m.heal_tick(Instant::now(), net);
                 let moved = m.retarget();
                 let kick = moved && m.route.is_some();
                 let connected = |s: &Option<String>| s.as_deref() == Some("Connected");
                 let newly_connected = !connected(&before.status) && connected(&m.state.warp.status) && m.state.warp.activity.is_none();
-                (moved || m.state.warp != before, std::mem::take(&mut m.warp_refresh_again), kick, newly_connected, resume)
+                (moved || m.state.warp != before, std::mem::take(&mut m.warp_refresh_again), kick, newly_connected, resume, heal)
             };
             if changed {
                 sh.notify();
@@ -1024,11 +1093,14 @@ impl Shared {
             if resume {
                 sh.resume();
             }
+            if heal {
+                sh.heal();
+            }
             if newly_connected {
                 // Connected, so Cloudflare is reachable: the time to finish a fresh WARP's setup
                 // (its end does what `warp_came_on` does).
                 if catch_unwind(warp::setup_rekey_needed).ok().flatten().is_some() {
-                    sh.run_warp(WarpJob::Setup, Step::FinishingSetup, By::Splitwire, warp_setup_key_job);
+                    sh.run_warp(WarpJob::Setup, Step::FinishingSetup, By::Splitwire, Box::new(warp_setup_key_job));
                 } else {
                     sh.update(|m| {
                         if m.state.warp.activity.is_none() && m.state.warp.status.as_deref() == Some("Connected") {
@@ -1310,7 +1382,9 @@ impl Shared {
                     crate::log!("WARP auto-resume: WARP isn't on; searching for an address (attempt {} of {RESUME_TRIES})",
                         RESUME_TRIES - m.resume_left);
                 }
-                By::Splitwire => {}
+                // Looked at a moment ago: it may have come on, or been turned off, meanwhile.
+                By::Heal if m.state.warp.status.as_deref() != Some("Connecting") => return None,
+                By::Heal | By::Splitwire => {}
             }
             self.warp_stop.store(false, Ordering::SeqCst);
             m.not_on_since = None;
@@ -1402,7 +1476,7 @@ impl Shared {
             }
             // A fresh read, so the check path isn't decided on a status from before the action.
             let status = catch_unwind(warp::status).ok().flatten();
-            let (kick, late_stop) = sh.update(|m| {
+            let (kick, late_stop, turned_on) = sh.update(|m| {
                 // Stop was clicked after the stop flag was read: disconnect next.
                 let late_stop = !stopped && matches!(m.state.warp.activity, Some(a) if a.step == Step::Stopping);
                 m.state.warp.activity = None;
@@ -1412,6 +1486,8 @@ impl Shared {
                 m.not_on_since = None;
                 m.user_off_since = None;
                 let connected = m.state.warp.status.as_deref() == Some("Connected");
+                let turned_on = result.is_ok() && connected && !late_stop && matches!(kind, WarpJob::Connect | WarpJob::Find);
+                m.heal.ours = turned_on || (m.heal.ours && !stopped && !late_stop && kind != WarpJob::Disconnect);
                 match result {
                     Ok(()) if connected && kind != WarpJob::Disconnect && !late_stop => {
                         m.warp_came_on();
@@ -1467,15 +1543,18 @@ impl Shared {
                     crate::log!("WARP auto-resume: WARP is left {} after a job of Splitwire's",
                         m.state.warp.status.as_deref().unwrap_or("not answering"));
                 }
-                (m.retarget_kick(), late_stop)
+                (m.retarget_kick(), late_stop, turned_on)
             });
             if kick {
                 sh.check();
             }
             if late_stop {
-                sh.run_warp(WarpJob::Disconnect, Step::TurningOff, By::Splitwire, warp_disconnect_job);
+                sh.run_warp(WarpJob::Disconnect, Step::TurningOff, By::Splitwire, Box::new(warp_disconnect_job));
             } else {
                 sh.refresh_warp(true);
+            }
+            if turned_on {
+                sh.faster_route();
             }
         });
         if spawned.is_err() {
@@ -1508,7 +1587,31 @@ impl Shared {
             }
             return;
         }
-        self.run_warp(WarpJob::Find, Step::trying(0, search_size()), By::Resume, warp_find_job);
+        self.run_warp(WarpJob::Find, Step::trying(0, search_size()), By::Resume, Box::new(warp_find_job));
+    }
+
+    /// WARP is stuck at Connecting (`Model::heal_tick`): search for an address that works, if
+    /// this network reaches the internet at all and WARP's key works with WireGuard.
+    fn heal(self: &Arc<Self>) {
+        let Ok(network) = catch_unwind(link::now) else { return };
+        if network.rtt.is_none() {
+            crate::log!("WARP is stuck at Connecting, but nothing answers on this network (no internet, or a sign-in page); looking again later");
+            return;
+        }
+        if !catch_unwind(warp::key_is_wireguard).unwrap_or(false) {
+            crate::log!("WARP is stuck at Connecting, but its key isn't a WireGuard one; leaving it");
+            return;
+        }
+        crate::log!("WARP is stuck at Connecting; looking for an address that works");
+        self.run_warp(WarpJob::Find, Step::trying(0, search_size()), By::Heal, Box::new(move |cx| warp_heal_job(cx, network)));
+    }
+
+    /// WARP has just been turned on: look whether its route is a slow one, while it is already
+    /// in use. Only if a faster one is likely does WARP reconnect.
+    fn faster_route(self: &Arc<Self>) {
+        let Some(slow) = catch_unwind(warp::check_route).ok().flatten() else { return };
+        let first = Step::Route { i: 2, n: warp::ROUTE_TRIES };
+        self.run_warp(WarpJob::Route, first, By::Splitwire, Box::new(move |cx| warp_route_job(cx, slow)));
     }
 
     /// Stop (the panel's link, the tray's "Stop connecting"): stops a connect or search while it
@@ -1534,14 +1637,14 @@ impl Shared {
         if lock(&self.model).state.warp.job.is_some() {
             self.warp_stop_now();
         } else {
-            self.run_warp(WarpJob::Disconnect, Step::TurningOff, By::User, warp_disconnect_job);
+            self.run_warp(WarpJob::Disconnect, Step::TurningOff, By::User, Box::new(warp_disconnect_job));
         }
     }
 
     // -- Timers --------------------------------------------------------------------------
 
     /// Every 90 s a check (when the bypass or WARP is on); a WARP status read every 10 s, or
-    /// every 2 s while the panel is open. After the PC wakes from sleep (the wall clock
+    /// every 2 s while the panel is open or WARP is trying to connect. After the PC wakes from sleep (the wall clock
     /// jumped), a check 8 s later, as on macOS.
     fn ticker(self: Arc<Self>) {
         let mut ticks: u64 = 0;
@@ -1569,7 +1672,9 @@ impl Shared {
             if idle_poll {
                 self.refresh_installed();
             }
-            if idle_poll || (ticks.is_multiple_of(WARP_POLL_TICKS) && self.panel_visible.load(Ordering::SeqCst)) {
+            let soon = || self.panel_visible.load(Ordering::SeqCst)
+                || lock(&self.model).state.warp.status.as_deref() == Some("Connecting");
+            if idle_poll || (ticks.is_multiple_of(WARP_POLL_TICKS) && soon()) {
                 self.refresh_warp(false);
             }
             if ticks.is_multiple_of(UPDATE_POLL_TICKS) {
@@ -1691,7 +1796,7 @@ enum Fail {
 }
 
 /// A WARP action, on its own thread.
-type WarpJobFn = fn(&mut Ctx<'_>) -> Result<(), Fail>;
+type WarpJobFn = Box<dyn FnOnce(&mut Ctx<'_>) -> Result<(), Fail> + Send>;
 
 /// WARP refused to connect: its setup isn't done, or something else (its words go under
 /// "Technical details").
@@ -1704,30 +1809,41 @@ fn refused(why: String) -> Fail {
 }
 
 /// WARP: connect as it is set up (with the saved endpoint override if there is one, else on
-/// WARP's own addresses); if that doesn't connect within `warp::TRY_SECONDS`, search for a
-/// working endpoint. Trying WARP's own addresses first means an open network never gets the
-/// override.
+/// WARP's own addresses); if that doesn't connect (within `warp::TRY_SECONDS` at most), search
+/// for a working endpoint. Trying WARP's own addresses first means an open network never gets
+/// the override. WARP is asked to connect at once; what it is set to, and how slow this network
+/// is, are read meanwhile.
 fn warp_connect_job(cx: &mut Ctx<'_>) -> Result<(), Fail> {
+    let started = Instant::now();
+    let network = link::start();
+    let (asked, setup) = warp::connect_and_read();
+    let saved = setup.endpoint.is_some();
     // Set to WireGuard (by an earlier search) with a MASQUE key, WARP dials MASQUE and can't get
     // through where the search found WireGuard was needed. Re-key now: on a network that reaches
     // Cloudflare (a hotspot) this succeeds, even though there the plain connect below would work
     // over MASQUE and no search would run. A WARP still on MASQUE is left as it is.
     let mut no_key = None;
-    if warp::protocol_is_wireguard() {
-        no_key = cx.key_step().err();
+    if setup.needs_key() {
+        no_key = cx.key_step().err(); // turns WARP off first
         if cx.stopped() {
             return Err(Fail::Stopped);
         }
+        cx.step(Step::connecting(saved));
+        warp::connect().map_err(refused)?;
+    } else {
+        asked.map_err(refused)?;
+        cx.step(Step::connecting(saved));
+        if setup.settled() {
+            (cx.emit)(Event::KeyReady);
+        }
     }
-    let saved = warp::endpoint_override();
-    cx.step(Step::connecting(saved.is_some()));
-    warp::connect().map_err(refused)?;
-    let started = std::time::Instant::now();
-    if warp::wait_connected(warp::TRY_SECONDS, cx.stop) {
+    if warp::wait_first_try(setup.settled(), &network, cx.stop) {
         crate::log!("WARP connected {} after {:.1} s",
-            if saved.is_some() { "with the saved endpoint" } else { "on its own addresses" }, started.elapsed().as_secs_f32());
-        rekey_if_fresh(cx)?;
-        return fastest_route(cx);
+            if saved { "with the saved endpoint" } else { "on its own addresses" }, started.elapsed().as_secs_f32());
+        if let Some(ep) = &setup.endpoint {
+            endpoints::remember(ep);
+        }
+        return if setup.settled() { Ok(()) } else { rekey_if_fresh(cx) };
     }
     if cx.stopped() {
         return Err(Fail::Stopped);
@@ -1738,9 +1854,9 @@ fn warp_connect_job(cx: &mut Ctx<'_>) -> Result<(), Fail> {
         warp::disconnect_and_wait(5); // not left dialing MASQUE at addresses that don't answer
         return Err(Fail::NoKey(why));
     }
-    crate::log!("WARP did not connect {}; searching (last status: {})",
-        if saved.is_some() { "with the saved endpoint" } else { "on its own addresses" }, warp::status_detail());
-    warp_search(cx)
+    crate::log!("WARP did not connect {} after {:.1} s; searching (last status: {})",
+        if saved { "with the saved endpoint" } else { "on its own addresses" }, started.elapsed().as_secs_f32(), warp::status_detail());
+    warp_search(cx, network.get(), saved)
 }
 
 /// WARP connected (seen by the status poll, for example right after WARP's own setup).
@@ -1800,15 +1916,12 @@ fn rekey_if_fresh(cx: &mut Ctx<'_>) -> Result<(), Fail> {
     }
 }
 
-/// WARP has just connected: on to the fastest route it can land on (`warp::settle_route`).
-fn fastest_route(cx: &mut Ctx<'_>) -> Result<(), Fail> {
-    if cx.stopped() {
-        return Err(Fail::Stopped);
-    }
+/// WARP is on, on a slow route: reconnect it until it lands on a fast one (`warp::settle_route`).
+fn warp_route_job(cx: &mut Ctx<'_>, slow: warp::Slow) -> Result<(), Fail> {
     let stop = cx.stop;
     let emit = &mut *cx.emit;
     let n = warp::ROUTE_TRIES;
-    match warp::settle_route(&mut |i| emit(Event::Step(Step::Route { i, n })), stop) {
+    match warp::settle_route(slow, &mut |i| emit(Event::Step(Step::Route { i, n })), stop) {
         Ok(_) => Ok(()),
         Err(why) => {
             crate::log!("WARP: {why}");
@@ -1818,7 +1931,19 @@ fn fastest_route(cx: &mut Ctx<'_>) -> Result<(), Fail> {
 }
 
 fn warp_find_job(cx: &mut Ctx<'_>) -> Result<(), Fail> {
-    warp_search(cx)
+    warp_search(cx, None, false)
+}
+
+/// The search for a WARP stuck at Connecting, which the user didn't ask for: if it finds
+/// nothing, WARP goes back to trying by itself, as it was, and no problem is shown.
+fn warp_heal_job(cx: &mut Ctx<'_>, network: Link) -> Result<(), Fail> {
+    match warp_search(cx, Some(network), true) {
+        Err(Fail::Problem(_) | Fail::NoKey(_)) => {
+            crate::log!("no address works on this network now; WARP keeps trying by itself");
+            warp::connect().map_err(refused)
+        }
+        ended => ended,
+    }
 }
 
 /// Disconnects and waits until WARP says so (asks twice).
@@ -1830,17 +1955,19 @@ fn warp_disconnect_job(_cx: &mut Ctx<'_>) -> Result<(), Fail> {
     }
 }
 
-fn warp_search(cx: &mut Ctx<'_>) -> Result<(), Fail> {
+/// Looks for an address that works. `network`: this one, if it was measured just now;
+/// `just_failed`: WARP was on its saved address until now and didn't connect.
+fn warp_search(cx: &mut Ctx<'_>, network: Option<Link>, just_failed: bool) -> Result<(), Fail> {
     // The search uses WireGuard: without a WireGuard key no endpoint can work.
     cx.key_step().map_err(Fail::NoKey)?;
     if cx.stopped() {
         return Err(Fail::Stopped);
     }
-    let n = search_size();
     let stop = cx.stop;
     let emit = &mut *cx.emit;
-    match warp::find_endpoint(n, &mut |i| emit(Event::Step(Step::trying(i, n))), stop) {
-        Ok(_) => fastest_route(cx),
+    let mut progress = |p: warp::Progress| emit(Event::Step(Step::Trying { i: p.i, n: p.n, left_s: p.left.as_secs() }));
+    match warp::find_endpoint(search_size(), network, just_failed, &mut progress, stop) {
+        Ok(_) => Ok(()),
         Err(SearchEnd::Stopped) => Err(Fail::Stopped),
         Err(SearchEnd::Refused(why)) => Err(refused(why)),
         Err(SearchEnd::DialsMasque(version)) => Err(Fail::Problem(Problem::KeepsOtherSetting { version })),
@@ -2335,6 +2462,7 @@ impl Controller {
                 armed_at: None,
                 resume_no_route: false,
                 sent_to_hotspot: false,
+                heal: Heal::default(),
             }),
             settings: Mutex::new(settings),
             pac,
@@ -2425,13 +2553,13 @@ impl Controller {
             }
             Command::WarpConnect => {
                 let saved = lock(&sh.model).state.warp.endpoint.is_some();
-                sh.run_warp(WarpJob::Connect, Step::connecting(saved), By::User, warp_connect_job);
+                sh.run_warp(WarpJob::Connect, Step::connecting(saved), By::User, Box::new(warp_connect_job));
             }
             Command::WarpDisconnect => sh.warp_off(),
             Command::WarpStop => {
                 sh.warp_stop_now();
             }
-            Command::WarpFind => sh.run_warp(WarpJob::Find, Step::trying(0, search_size()), By::User, warp_find_job),
+            Command::WarpFind => sh.run_warp(WarpJob::Find, Step::trying(0, search_size()), By::User, Box::new(warp_find_job)),
             Command::GetWarp => sh.get_warp(),
             Command::OpenInstaller => sh.open_installer(),
             Command::DismissNotice => sh.update(|m| m.state.warp.notice = None),
@@ -2663,26 +2791,24 @@ mod tests {
             armed_at: None,
             resume_no_route: false,
             sent_to_hotspot: false,
+            heal: Heal::default(),
         }
     }
 
-    /// The panel's time estimates come from the same constants as the waits: 18 s per try plus
-    /// 4 s of overhead, 16 addresses. Address 3 of 16 leaves 14 tries: 308 s, "up to 6 minutes
-    /// left"; the whole search 352 s, "up to 6 minutes"; a connect 374 s, "up to 7 minutes".
+    /// The panel's time estimates come from the same constants as the waits. Before the network
+    /// is measured: 16 addresses at 10 + 2 s, then 3 at 18 + 2 s: 252 s, "up to 5 minutes"; with
+    /// the first try before it, 272 s, "up to 5 minutes".
     #[test]
     fn time_estimates() {
         assert_eq!(search_size(), 16);
         assert_eq!(warp::TRY_SECONDS, 18);
-        assert_eq!(per_try_seconds(), 22);
-        assert_eq!(seconds_left(3, 16), 308);
-        assert_eq!(seconds_left(3, 16).div_ceil(60), 6);
-        assert_eq!(seconds_left(16, 16), 22);
-        assert_eq!(seconds_left(0, 16), 352, "before the first try: the whole search");
-        assert_eq!(seconds_left(0, 16).div_ceil(60), 6);
-        assert_eq!(seconds_left(1, 16), 352);
-        assert_eq!(connect_seconds(16), 374);
-        assert_eq!(connect_seconds(16).div_ceil(60), 7);
-        assert_eq!(Step::trying(3, 16), Step::Trying { i: 3, n: 16, left_s: 308 });
+        assert_eq!(seconds_left(0, 16), 252, "before the first try: the whole search");
+        assert_eq!(seconds_left(1, 16), 252);
+        assert_eq!(seconds_left(3, 16), 228);
+        assert_eq!(seconds_left(16, 16), 72);
+        assert_eq!(connect_seconds(16), 272);
+        assert_eq!(connect_seconds(16).div_ceil(60), 5);
+        assert_eq!(Step::trying(3, 16), Step::Trying { i: 3, n: 16, left_s: 228 });
         assert!(Step::connecting(false).stoppable() && Step::trying(2, 16).stoppable());
         for s in [Step::FinishingSetup, Step::Reconnecting, Step::Route { i: 2, n: 4 }, Step::RestoringSettings, Step::TurningOff, Step::Stopping] {
             assert!(!s.stoppable(), "{s:?}");
@@ -2693,7 +2819,7 @@ mod tests {
     #[test]
     fn warp_json() {
         let a = Activity { step: Step::trying(3, 16), started_ms: 5 };
-        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"trying","i":3,"n":16,"left_s":308,"started_ms":5}"#);
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"trying","i":3,"n":16,"left_s":228,"started_ms":5}"#);
         let a = Activity { step: Step::Route { i: 2, n: 4 }, started_ms: 5 };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"route","i":2,"n":4,"started_ms":5}"#);
         let a = Activity { step: Step::FinishingSetup, started_ms: 5 };
@@ -2709,6 +2835,72 @@ mod tests {
         assert_eq!(serde_json::to_string(&Notice::SetupDone).unwrap(), r#""setup_done""#);
         assert_eq!(serde_json::to_string(&Notice::OnAfterHotspot).unwrap(), r#""on_after_hotspot""#);
         assert_eq!(serde_json::to_string(&WarpJob::Setup).unwrap(), r#""setup""#);
+        assert_eq!(serde_json::to_string(&WarpJob::Route).unwrap(), r#""route""#);
+    }
+
+    /// A WARP that Splitwire turned on and that is stuck at Connecting gets a search by itself:
+    /// not at once, less and less often, never against the user, and only for an address of ours.
+    #[test]
+    fn heals_a_stuck_warp() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let home: Option<IpAddr> = "192.168.1.5".parse().ok();
+        let campus: Option<IpAddr> = "10.20.0.7".parse().ok();
+        let set = |m: &mut Model, status: &str| m.state.warp.status = Some(status.to_string());
+        let mut m = test_model();
+        m.state.warp.full_tunnel = true;
+        m.heal.ours = true;
+        set(&mut m, "Connecting");
+        assert!(!m.heal_tick(at(0), home));
+        assert!(!m.heal_tick(at(24), home));
+        assert!(m.heal_tick(at(25), home));
+        // Found nothing: two minutes, then five.
+        assert!(!m.heal_tick(at(30), home));
+        assert!(!m.heal_tick(at(140), home));
+        assert!(m.heal_tick(at(150), home));
+        assert!(!m.heal_tick(at(160), home));
+        assert!(!m.heal_tick(at(400), home));
+        assert!(m.heal_tick(at(460), home));
+        // Another network: soon again.
+        assert!(!m.heal_tick(at(470), campus));
+        assert!(m.heal_tick(at(495), campus));
+        // Without a network it waits, and the wait doesn't count.
+        assert!(!m.heal_tick(at(500), None));
+        assert!(!m.heal_tick(at(900), None));
+        assert!(!m.heal_tick(at(901), campus));
+        // On in between: starts over.
+        set(&mut m, "Connected");
+        assert!(!m.heal_tick(at(910), None));
+        set(&mut m, "Connecting");
+        assert!(!m.heal_tick(at(920), campus));
+        assert!(m.heal_tick(at(945), campus));
+        // While a job of ours runs, never; the wait starts after it.
+        m.state.warp.activity = Some(Activity::new(Step::trying(1, 16)));
+        assert!(!m.heal_tick(at(2000), campus));
+        m.state.warp.activity = None;
+        assert!(!m.heal_tick(at(2001), campus));
+        // The user turned WARP off, then on in WARP's own app, on WARP's own addresses: theirs.
+        set(&mut m, "Disconnected");
+        assert!(!m.heal_tick(at(2002), None));
+        set(&mut m, "Connecting");
+        assert!(!m.heal_tick(at(2003), campus));
+        assert!(!m.heal_tick(at(9000), campus));
+        // ... but on an address Splitwire found, it is ours (WARP starts with the computer).
+        m.state.warp.endpoint = Some("188.114.97.1:854".to_string());
+        assert!(!m.heal_tick(at(9001), campus));
+        assert!(m.heal_tick(at(9030), campus));
+        m.state.warp.endpoint = Some("203.0.113.9:2408".to_string());
+        assert!(!m.heal_tick(at(9031), campus));
+        assert!(!m.heal_tick(at(20000), campus));
+        // The search after the hotspot setup and the hotspot card come first.
+        m.heal.ours = true;
+        m.arm_resume("test");
+        assert!(!m.heal_tick(at(20001), campus));
+        assert!(!m.heal_tick(at(30000), campus));
+        m.disarm_resume("test");
+        m.state.warp.needs_hotspot = true;
+        assert!(!m.heal_tick(at(30001), campus));
+        assert!(!m.heal_tick(at(40000), campus));
     }
 
     /// WARP connected by any route: the problem goes, the no-address count restarts, and after
