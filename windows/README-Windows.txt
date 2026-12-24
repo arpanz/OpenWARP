@@ -42,7 +42,7 @@ START HERE (7 STEPS)
 6. Turn WARP on, and wait
    Click the WARP switch in Splitwire. Wait until it says "WARP is on".
    - At home or on mobile data, this takes a few seconds.
-   - On a network that blocks WARP, it can take up to 7 minutes. Splitwire
+   - On a network that blocks WARP, it can take up to 5 minutes. Splitwire
      tries up to 16 addresses and shows how far it is, for example
      "Trying other addresses: 3 of 16".
    - The first time, it may also say "Finishing WARP's setup". This can

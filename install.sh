@@ -252,7 +252,7 @@ linux_install() {
     warp-cli registration new </dev/tty || echo "Not done. Later: click Set up WARP in Splitwire."
   fi
   echo
-  echo "Next: in Splitwire, turn WARP on and wait until it says \"WARP is on\". On a network that blocks WARP, this can take up to 7 minutes."
+  echo "Next: in Splitwire, turn WARP on and wait until it says \"WARP is on\". On a network that blocks WARP, this can take up to 5 minutes."
   echo "Help with pictures: the Help button in Splitwire."
 }
 
@@ -311,7 +311,7 @@ if [[ -z ${SPLITWIRE_NO_OPEN:-} ]]; then
   open "$APP"
   say "Splitwire is running. Click the shield in the menu bar, at the top right of the screen."
   if have_warp; then
-    echo "Turn the WARP switch on and wait until it says \"WARP is on\". On a network that blocks WARP, this can take up to 7 minutes."
+    echo "Turn the WARP switch on and wait until it says \"WARP is on\". On a network that blocks WARP, this can take up to 5 minutes."
   fi
 fi
 

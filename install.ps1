@@ -83,7 +83,7 @@ try {
             Say 'Splitwire is running. Click the shield next to the clock (click ^ first if you don''t see it).'
             Write-Host 'To open it later, press the Windows key and type Splitwire.'
             if (Test-Path $warp) {
-                Write-Host 'Turn the WARP switch on and wait until it says "WARP is on". On a network that blocks WARP, this can take up to 7 minutes.'
+                Write-Host 'Turn the WARP switch on and wait until it says "WARP is on". On a network that blocks WARP, this can take up to 5 minutes.'
             }
         }
     }

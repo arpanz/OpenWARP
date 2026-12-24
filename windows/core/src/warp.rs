@@ -1219,7 +1219,7 @@ impl Seen {
     }
 
     /// What `text` remembers, unless it is older than `ROUTE_MEMORY_S` (or from the future).
-    /// Splitwire before 0.6 wrote no counts: they read as 0.
+    /// Splitwire 0.5.0 and older wrote no counts: they read as 0.
     fn from_text(text: &str, now: u64) -> Seen {
         let mut lines = text.lines();
         let mut head = lines.next().unwrap_or_default().split_whitespace();

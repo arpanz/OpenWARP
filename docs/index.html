@@ -132,7 +132,7 @@
       <li class="step rv" style="--i:0">
         <span class="step-n mono">01</span>
         <h3>Tries other endpoints</h3>
-        <p>On macOS, Windows and Linux it works through up to 16 candidate <code>IP:port</code> pairs, <code>188.114.97.1:854</code> and <code>188.114.98.1:500</code> first, 18 s each, and keeps the first one that completes a WireGuard handshake. Android pings 32 at once, tries the few that answer, then the rest one by one. The panel shows how far it is.</p>
+        <p>On macOS, Windows and Linux it works through up to 16 candidate <code>IP:port</code> pairs, <code>188.114.97.1:854</code> and <code>188.114.98.1:500</code> first, and keeps the first one that completes a WireGuard handshake. Addresses that worked before come first, and how long each one gets depends on how fast the network is. Android pings up to 88 of them and connects through the fastest that answers. The panel shows how far it is.</p>
       </li>
       <li class="step rv" style="--i:1">
         <span class="step-n mono">02</span>
@@ -320,7 +320,7 @@
         <li><b>Unzip</b> and move <b>Splitwire.app</b> to Applications, then open it.</li>
         <li>When macOS says it can't be opened, click <b>Done</b>. Then go to <b>System Settings → Privacy &amp; Security</b>, scroll down and click <b>Open Anyway</b>.</li>
         <li>Click the shield in the menu bar. No WARP yet? Click <b>Get Cloudflare WARP</b>: Splitwire downloads Cloudflare's installer and opens it (it asks for your password). Then accept WARP's terms in its app. <span class="mute">(Skip this if you only want the bypass. Download blocked? Use your phone's hotspot once, or get it from <a class="link" href="https://one.one.one.one/">one.one.one.one</a>.)</span></li>
-        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes; the panel shows how far it is ("Trying other addresses: 3 of 16").</li>
+        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 5 minutes; the panel shows how far it is ("Trying other addresses: 3 of 16").</li>
         <li>Only if Splitwire says <b>One-time setup: use your phone's hotspot</b>: connect to the hotspot, turn WARP on, and wait for <b>Done. WARP is set up.</b> Back on your usual Wi-Fi, WARP turns on by itself. <span class="mute">(Lost? The <b>Help</b> button in the panel opens a picture guide.)</span></li>
       </ol>
     </div>
@@ -346,7 +346,7 @@
         <li><b>Extract the whole zip</b> to a folder and run <b>Splitwire.exe</b>. Keep <code>ciadpi.exe</code> next to it. <b>Start here.png</b> in the folder shows every step in pictures.</li>
         <li>If SmartScreen says "Windows protected your PC", click <b>More info → Run anyway</b>.</li>
         <li>Click the shield in the taskbar tray (under <b>^</b> if hidden). No WARP yet? Click <b>Get Cloudflare WARP</b>: Splitwire downloads Cloudflare's installer and starts it (Windows asks for admin permission). Then accept WARP's terms in its app. <span class="mute">(Skip this if you only want the bypass. Download blocked? Use your phone's hotspot once, or get it from <a class="link" href="https://one.one.one.one/">one.one.one.one</a>.)</span></li>
-        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes; the panel shows how far it is, and <b>Stop</b> gives up.</li>
+        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 5 minutes; the panel shows how far it is, and <b>Stop</b> gives up.</li>
         <li>Only if Splitwire says <b>One-time setup: use your phone's hotspot</b>: connect to the hotspot, turn WARP on, and wait for <b>Done. WARP is set up.</b> Back on your usual Wi-Fi, WARP turns on by itself. <span class="mute">(The <b>Help</b> button opens the picture guide too.)</span></li>
       </ol>
     </div>
@@ -372,7 +372,7 @@
         <li>Run the line above, or <b>unpack</b> the download and run <code>./install.sh</code> in it. <b>Start here.png</b> in the folder shows every step in pictures.</li>
         <li>Splitwire's window opens. Later, find <b>Splitwire</b> in your apps; closing the window keeps it running.</li>
         <li>No WARP yet? Click <b>Get Cloudflare WARP</b> and type your password: Splitwire installs Cloudflare's own package. Then click <b>Set up WARP</b> and accept Cloudflare's terms in the terminal that opens. <span class="mute">(Skip this if you only want the bypass. Cloudflare packages WARP for Ubuntu, Debian, Fedora and RHEL; others, see <a class="link" href="https://one.one.one.one/">one.one.one.one</a>.)</span></li>
-        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes; the window shows how far it is, and <b>Stop</b> gives up.</li>
+        <li>Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 5 minutes; the window shows how far it is, and <b>Stop</b> gives up.</li>
         <li>Only if Splitwire says <b>One-time setup: use your phone's hotspot</b>: connect to the hotspot, turn WARP on, and wait for <b>Done. WARP is set up.</b> Back on your usual Wi-Fi, WARP turns on by itself. <span class="mute">(The <b>Help</b> button opens the picture guide too.)</span></li>
       </ol>
     </div>

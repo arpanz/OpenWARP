@@ -668,7 +668,7 @@ enum Warp {
         }
 
         /// What was remembered, unless saved more than `routeMemory` ago (or in the future).
-        /// (Splitwire before 0.6 saved only the cities.)
+        /// (Splitwire 0.5.0 and older saved only the cities.)
         static func remembered(_ cities: [String: Int]?, missed: [String: Int]? = nil, draws: Int = 0, saved: Date?, now: Date = Date()) -> Seen {
             guard let cities, let saved, saved <= now, now.timeIntervalSince(saved) <= Warp.routeMemory else { return Seen() }
             let good = cities.filter { k, _ in !k.isEmpty && k.count <= 5 && k.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } }

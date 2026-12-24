@@ -427,8 +427,8 @@ function drawPanel(c, L, f) {
   // title + the line under it: the app's own words (Sources/WarpCard.swift, windows/app/ui/panel.js)
   swapText(c, [[0, 'WARP is off'], [T.warp, 'Connecting…'], [T.on, 'WARP is on']], f, x + 24, cy + 126, { size: 29, weight: 700, ls: -0.03 });
   let body = 'Turn it on to open sites and apps this network blocks.';
-  if (f >= T.warp) body = "Trying WARP's own addresses. On a network that blocks WARP this can take up to 7 minutes. You can close this panel.";
-  if (f >= T.search) body = 'Trying other addresses: 1 of 16. Up to 6 minutes left. Slow is normal on a network that blocks WARP.';
+  if (f >= T.warp) body = "Trying WARP's own addresses. On a network that blocks WARP this can take up to 5 minutes. You can close this panel.";
+  if (f >= T.search) body = 'Trying other addresses: 1 of 16. Up to 3 minutes left. Slow is normal on a network that blocks WARP.';
   if (f >= T.on) body = 'Blocked sites and apps should work now.';
   const bodyAt = [[0, 0], [T.warp, T.warp], [T.search, T.search], [T.on, T.on]].reduce((a, [f0]) => f >= f0 ? f0 : a, 0);
   const bf = bodyAt === 0 ? 1 : E.outC(P(f, bodyAt, bodyAt + 10));
@@ -522,7 +522,7 @@ function render(c, L, frame, opts = {}) {
 const CAPTIONS = {
   off:    'On this network the WARP app sits at <b>Connecting…</b> forever. Click the switch.',
   block:  "WARP tries its own addresses. The firewall drops them by IP: <b>only WARP uses them</b>, so blocking costs nothing.",
-  search: "WARP doesn't connect within 18 s, so Splitwire switches it to WireGuard and tries other Cloudflare addresses, <b>one at a time</b>, up to 16.",
+  search: "WARP's address doesn't answer, so Splitwire switches it to WireGuard and tries other Cloudflare addresses, <b>one at a time</b>, up to 16.",
   shake:  '<b>188.114.97.1:854</b> answers the WireGuard handshake. That range also carries ordinary web traffic, so it stays open.',
   on:     'Connected. The firewall sees only encrypted UDP to a Cloudflare address. <b>Every test site opens.</b>',
   check:  'Sites are checked again every 90 s, through WARP, never directly, so you always know it still works.',
