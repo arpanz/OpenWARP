@@ -5,6 +5,9 @@
 #   connect   ms until an open address reads Connected
 #   answer    ms until an open address answers (then the reason moves past Happy Eyeballs)
 #   hang      if there, every command hangs
+#   down      if there, every command fails: WARP's service isn't running (yet)
+#   ignore    if there, `disconnect` says Success but nothing happens
+#   account   the account type (Free)
 #   refuse    if there, `connect` fails with this text
 #   noreason  if there, `status` gives no reason, as older versions
 D=${FAKE_WARP:?}
@@ -13,6 +16,7 @@ get() { cat "$D/$1" 2>/dev/null || printf '%s' "$2"; }
 say() { printf '%s %s\n' "$(now)" "$*" >>"$D/calls"; }
 
 [ -e "$D/hang" ] && exec sleep 600
+[ -e "$D/down" ] && { echo "Error: Unable to connect to the CloudflareWARP daemon" >&2; exit 1; }
 sleep 0.02 # what starting the real one and asking its service takes, at least
 say "$@"
 
@@ -31,13 +35,13 @@ case "$*" in
 "connect")
   if [ -e "$D/refuse" ]; then echo "Error: $(get refuse)" >&2; exit 1; fi
   now >"$D/since"; echo Success ;;
-"disconnect") rm -f "$D/since"; echo Success ;;
+"disconnect") [ -e "$D/ignore" ] || rm -f "$D/since"; echo Success ;;
 "settings")
   echo "Merged settings:"
   ep=$(get endpoint); [ -n "$ep" ] && printf '(user set)\tOverride WARP endpoint: %s\n' "$ep"
   printf '(user set)\tMode: Warp\n(user set)\tWARP tunnel protocol: %s\n' "$(get protocol MASQUE)" ;;
 "registration show")
-  printf 'Account type: Free\nDevice ID: 11111111-2222-3333-4444-555555555555\nPublic key: '
+  printf 'Account type: %s\nDevice ID: 11111111-2222-3333-4444-555555555555\nPublic key: ' "$(get account Free)"
   printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' ;;
 "tunnel protocol set "*) printf '%s' "$4" >"$D/protocol"; echo Success ;;
 "tunnel endpoint set "*) printf '%s' "$4" >"$D/endpoint"; echo Success ;;

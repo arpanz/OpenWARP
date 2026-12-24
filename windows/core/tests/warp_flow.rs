@@ -25,6 +25,10 @@ impl Fake {
         self.set("endpoint", endpoint);
         self.set("protocol", "WireGuard");
     }
+    /// WARP is on, or trying to be, since long before Splitwire looked.
+    fn on(&self) {
+        self.set("since", "0");
+    }
     fn calls(&self) -> Vec<String> {
         self.get("calls").lines().filter_map(|l| l.split_once(' ')).map(|(_, c)| c.to_string()).collect()
     }
@@ -57,8 +61,12 @@ fn alone(test: &str, body: impl FnOnce(&Fake, &Path)) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn launch() -> Controller {
+    Controller::start(PathBuf::from("/nonexistent/ciadpi"), Box::new(|_| {}))
+}
+
 fn start() -> Controller {
-    let c = Controller::start(PathBuf::from("/nonexistent/ciadpi"), Box::new(|_| {}));
+    let c = launch();
     wait(&c, 5.0, "the first read", |s| s.warp.loaded && s.warp.full_tunnel);
     c
 }
@@ -116,7 +124,7 @@ fn a_dead_address_is_left_quickly_for_one_that_worked() {
         let c = start();
         c.send(Command::WarpConnect);
         let took = wait(&c, 15.0, "connect", |s| is(s, "Connected"));
-        assert!(took < Duration::from_secs(9), "{took:?}");
+        assert!(took < Duration::from_secs(11), "{took:?}");
         assert_eq!(warp.get("endpoint"), "188.114.99.1:4500");
         assert!(std::fs::read_to_string(data.join("warp_endpoints.txt")).unwrap().starts_with("188.114.99.1:4500\n"));
         c.shutdown();
@@ -195,6 +203,104 @@ fn a_stuck_warp_heals() {
         assert_eq!(warp.get("endpoint"), "188.114.98.1:500");
         assert_eq!(c.state().warp.problem, None);
         c.shutdown();
+    });
+}
+
+/// While Splitwire heals a stuck WARP, the user turns it off in Cloudflare's own app: it stays
+/// off, on the address it had.
+#[test]
+fn turning_warp_off_elsewhere_ends_a_heal() {
+    if !splitwire_core::warp::ipv4_route() {
+        return;
+    }
+    alone("turning_warp_off_elsewhere_ends_a_heal", |warp, _| {
+        warp.saved("188.114.97.1:854");
+        warp.on();
+        let c = start();
+        wait(&c, 45.0, "healing", trying);
+        std::thread::sleep(Duration::from_secs(1));
+        warp.unset("since");
+        let took = wait(&c, 5.0, "the end of the search", |s| is(s, "Disconnected"));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(warp.get("endpoint"), "188.114.97.1:854");
+        let connects = |w: &Fake| w.calls().iter().filter(|c| *c == "connect").count();
+        let before = connects(warp);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(connects(warp), before);
+        assert!(is(&c.state(), "Disconnected"));
+        c.shutdown();
+    });
+}
+
+/// The user turns a stuck WARP off, WARP doesn't do it: Splitwire says so, and doesn't start to
+/// look for an address that turns it on.
+#[test]
+fn a_turn_off_that_failed_is_not_undone() {
+    alone("a_turn_off_that_failed_is_not_undone", |warp, _| {
+        warp.saved("188.114.97.1:854");
+        warp.on();
+        let c = start();
+        warp.set("ignore", "");
+        c.send(Command::WarpDisconnect);
+        wait(&c, 15.0, "the problem", |s| s.warp.activity.is_none() && s.warp.problem == Some(Problem::DisconnectFailed));
+        std::thread::sleep(Duration::from_secs(32));
+        assert!(!warp.calls().iter().any(|c| c == "connect" || c.starts_with("tunnel")), "{:?}", warp.calls());
+        c.shutdown();
+    });
+}
+
+/// A WARP that an organization manages is its administrator's: stuck or not, it is left alone.
+#[test]
+fn a_managed_warp_is_left_alone() {
+    alone("a_managed_warp_is_left_alone", |warp, _| {
+        warp.set("account", "Team");
+        warp.saved("188.114.97.1:854");
+        warp.on();
+        let c = start();
+        std::thread::sleep(Duration::from_secs(33));
+        assert!(warp.calls().iter().any(|c| c == "registration show"), "{:?}", warp.calls());
+        assert!(!warp.calls().iter().any(|c| c.starts_with("tunnel")), "{:?}", warp.calls());
+        assert!(is(&c.state(), "Connecting"));
+        c.shutdown();
+    });
+}
+
+/// Both start with the computer, and WARP's service is up later than Splitwire: what WARP is set
+/// to is read once it answers, so a stuck one still heals.
+#[test]
+fn heals_a_warp_that_answered_late() {
+    if !splitwire_core::warp::ipv4_route() {
+        return;
+    }
+    alone("heals_a_warp_that_answered_late", |warp, _| {
+        warp.set("open", "188.114.98.1:500\n");
+        warp.saved("188.114.97.1:854");
+        warp.on();
+        warp.set("down", "");
+        let c = launch();
+        wait(&c, 5.0, "the first read", |s| s.warp.loaded && s.warp.status.is_none());
+        warp.unset("down");
+        wait(&c, 60.0, "healing", |s| is(s, "Connected"));
+        assert_eq!(warp.get("endpoint"), "188.114.98.1:500");
+        c.shutdown();
+    });
+}
+
+/// Quitting in the middle of a search leaves WARP off, on the address it had, not on the one
+/// being tried.
+#[test]
+fn quitting_during_a_search_puts_the_address_back() {
+    alone("quitting_during_a_search_puts_the_address_back", |warp, _| {
+        warp.saved("188.114.99.1:2408");
+        let c = start();
+        c.send(Command::WarpFind);
+        wait(&c, 20.0, "the second address", |s| matches!(s.warp.activity.map(|a| a.step), Some(Step::Trying { i: 2, .. })));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_ne!(warp.get("endpoint"), "188.114.99.1:2408");
+        let started = Instant::now();
+        c.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!((warp.get("endpoint").as_str(), warp.get("since").as_str()), ("188.114.99.1:2408", ""));
     });
 }
 

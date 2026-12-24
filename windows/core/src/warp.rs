@@ -89,8 +89,14 @@ fn parse_status(out: &str) -> Option<(String, Stage)> {
             serde_json::from_str(&out[start..=end]).ok()?
         }
     };
-    let stage = value.get("reason").map_or(Stage::Unknown, |r| Stage::of(&r.to_string()));
-    Some((value.get("status")?.as_str()?.to_string(), stage))
+    let status = value.get("status")?.as_str()?.to_string();
+    let reason = value.get("reason").filter(|r| !r.is_null()).map(|r| r.to_string());
+    let stage = match &reason {
+        // WARP also reads Disconnected for a moment by itself ("Settings changed").
+        r if status == "Disconnected" && r.as_deref().is_none_or(|r| r.to_ascii_lowercase().contains("manual")) => Stage::TurnedOff,
+        r => r.as_deref().map_or(Stage::Unknown, Stage::of),
+    };
+    Some((status, stage))
 }
 
 /// How far WARP has got while it reads "Connecting", from the reason it gives.
@@ -102,6 +108,8 @@ enum Stage {
     Answered,
     /// No reason given (older versions), or one we don't know.
     Unknown,
+    /// Not connecting: "Disconnected", because someone (or Splitwire) turned WARP off.
+    TurnedOff,
 }
 
 impl Stage {
@@ -229,12 +237,21 @@ pub const PATIENT_TRIES: usize = 3;
 /// The least WARP gets over MASQUE (on its own addresses) before a search: it may first have to
 /// fall back from UDP to TCP, which takes it several seconds.
 const MASQUE_MIN: Duration = Duration::from_secs(12);
+/// The least the first address gets, which worked before (or are WARP's own): WireGuard asks
+/// again after 5 s when its first packet got lost. In a search a lost packet hardly matters:
+/// the next address is as good.
+const FIRST_MIN: Duration = Duration::from_secs(7);
+/// How long WARP must read turned off, in a connect of ours, to count as turned off by someone.
+const OFF_FOR: Duration = Duration::from_millis(800);
 
 /// How long one try may take: `full` once the address answered (or may still), `quick` while it
 /// stays silent.
 struct Limits<'a> {
     quick: &'a dyn Fn() -> Duration,
     full: Duration,
+    /// Splitwire connects by itself, not for a click: when WARP is turned off meanwhile (in
+    /// Cloudflare's app, say), that is what the user wants, and the wait ends.
+    yields: bool,
 }
 
 /// Asks WARP to connect. Err(what warp-cli said) if it refused (for example: WARP isn't set
@@ -290,6 +307,8 @@ enum Waited {
     /// Not connected, and this WARP doesn't say how far it got.
     Unsure,
     Stopped,
+    /// Someone else turned WARP off (`Limits::yields`).
+    TurnedOff,
 }
 
 /// Waits for "Connected" within `limits` (by the clock: the status reads take time too); ends
@@ -297,6 +316,7 @@ enum Waited {
 fn wait_within(limits: &Limits<'_>, stop: &dyn Fn() -> bool) -> Waited {
     let started = Instant::now();
     let mut far = Stage::Unknown;
+    let mut off_since = None;
     loop {
         if stop() {
             return Waited::Stopped;
@@ -308,15 +328,24 @@ fn wait_within(limits: &Limits<'_>, stop: &dyn Fn() -> bool) -> Waited {
         if status.as_deref() == Some("Connected") {
             return Waited::Connected;
         }
-        if far != Stage::Answered && stage != Stage::Unknown {
-            far = stage;
+        if stage == Stage::TurnedOff {
+            let since = *off_since.get_or_insert(waited);
+            if limits.yields && waited - since >= OFF_FOR {
+                return Waited::TurnedOff;
+            }
+        } else {
+            off_since = None;
+            if far != Stage::Answered && stage != Stage::Unknown {
+                far = stage;
+            }
         }
         let limit = if far == Stage::Answered { limits.full } else { (limits.quick)().min(limits.full) };
         if waited >= limit {
             return match far {
+                _ if limits.yields && off_since.is_some() => Waited::TurnedOff,
                 Stage::Answered => Waited::Answered,
                 Stage::Waiting => Waited::Silent,
-                Stage::Unknown => Waited::Unsure,
+                Stage::Unknown | Stage::TurnedOff => Waited::Unsure,
             };
         }
         std::thread::sleep(poll_pause(waited).min(limit - waited));
@@ -326,17 +355,17 @@ fn wait_within(limits: &Limits<'_>, stop: &dyn Fn() -> bool) -> Waited {
 /// Waits up to `seconds` for "Connected"; gives up early (false) once `stop()` is true.
 pub fn wait_connected(seconds: u32, stop: &dyn Fn() -> bool) -> bool {
     let full = Duration::from_secs(u64::from(seconds));
-    wait_within(&Limits { quick: &|| full, full }, stop) == Waited::Connected
+    wait_within(&Limits { quick: &|| full, full, yields: false }, stop) == Waited::Connected
 }
 
 /// The first try of a connect, while `link` is being measured: up to `TRY_SECONDS`, less if the
 /// address stays silent. `wireguard`: WARP is on WireGuard (else it may take its time to fall
 /// back to another protocol).
 pub fn wait_first_try(wireguard: bool, link: &Measuring, stop: &dyn Fn() -> bool) -> bool {
-    let least = if wireguard { Duration::ZERO } else { MASQUE_MIN };
+    let least = if wireguard { FIRST_MIN } else { MASQUE_MIN };
     // Not measured yet: the most, until it is.
     let quick = || link.get().map_or(Duration::MAX, |l| l.quick()).max(least);
-    wait_within(&Limits { quick: &quick, full: Duration::from_secs(u64::from(TRY_SECONDS)) }, stop) == Waited::Connected
+    wait_within(&Limits { quick: &quick, full: Duration::from_secs(u64::from(TRY_SECONDS)), yields: false }, stop) == Waited::Connected
 }
 
 /// This PC has a way to WARP's IPv4 addresses (a hotspot with IPv6 only, or no network, has
@@ -564,6 +593,13 @@ impl Setup {
 /// the click. (With a key that can't work, `ensure_wireguard_key` turns it off again.)
 pub fn connect_and_read() -> (Result<(), String>, Setup) {
     both(connect, Setup::read)
+}
+
+/// Splitwire may change WARP's address by itself: a free WARP with a WireGuard key. A managed
+/// one (Zero Trust) is its administrator's.
+pub fn may_heal() -> bool {
+    let (code, out) = cmd(&["registration", "show"]);
+    code == 0 && is_free_account(&out) && parse_key_kind(&out) == Some(KeyKind::WireGuard)
 }
 
 /// WARP's key reads as a WireGuard one (false when it is a MASQUE one or can't be read).
@@ -838,6 +874,8 @@ fn one_line(s: &str) -> String {
 pub enum SearchEnd {
     /// `stop()` turned true.
     Stopped,
+    /// Someone else turned WARP off during a search that `yields`.
+    TurnedOff,
     /// WARP itself refused to connect (what warp-cli said): no address will help.
     Refused(String),
     /// WARP kept dialing MASQUE although set to WireGuard (its version, if known): other
@@ -870,6 +908,20 @@ pub fn time_left(i: usize, tries: usize, patient: usize, quick: Duration) -> Dur
     (quick + TRY_OVERHEAD) * quick_left as u32 + (Duration::from_secs(u64::from(TRY_SECONDS)) + TRY_OVERHEAD) * patient_left as u32
 }
 
+/// What `find_endpoint` is to do.
+#[derive(Debug, Clone, Default)]
+pub struct Search {
+    /// Addresses to try at most.
+    pub max_tries: usize,
+    /// This network, if it was measured already.
+    pub link: Option<Link>,
+    /// WARP was on its saved address a moment ago and didn't connect, so that one isn't tried
+    /// first again.
+    pub just_failed: bool,
+    /// Nobody asked for this search: it ends when someone turns WARP off meanwhile.
+    pub yields: bool,
+}
+
 /// Tries addresses over WireGuard until one connects; leaves WARP connected on it (and
 /// remembers it). If none does (or `stop()` turns true), disconnects and puts back the override
 /// it started with (an endpoint that worked before), or removes the override if there was none,
@@ -878,16 +930,8 @@ pub fn time_left(i: usize, tries: usize, patient: usize, quick: Duration) -> Dur
 ///
 /// Two passes: each address gets the time one that works needs on this link (`Link::quick`), and
 /// the full `TRY_SECONDS` once it answers. If none connects, the best few get the full time.
-///
-/// `link`: this network, if it was measured already. `just_failed`: WARP was on its saved
-/// address a moment ago and didn't connect, so that one isn't tried first again.
-pub fn find_endpoint(
-    max_tries: usize,
-    link: Option<Link>,
-    just_failed: bool,
-    progress: &mut dyn FnMut(Progress),
-    stop: &dyn Fn() -> bool,
-) -> Result<String, SearchEnd> {
+pub fn find_endpoint(search: Search, progress: &mut dyn FnMut(Progress), stop: &dyn Fn() -> bool) -> Result<String, SearchEnd> {
+    let Search { max_tries, link, just_failed, yields } = search;
     // Put back afterwards if nothing better is found: an endpoint that worked before may just
     // have been slow this time (or the search was stopped), and without it the next connect
     // starts on WARP's own addresses, which a network like this blocks.
@@ -911,9 +955,8 @@ pub fn find_endpoint(
     let failed = prior.as_deref().filter(|_| just_failed);
     let order = endpoints::search_order(&endpoints::remembered(), &link.silent, failed, max_tries);
     // The saved address first: it worked before, and may only have been too slow.
-    let mut second: Vec<String> = prior.iter().cloned().chain(order.iter().cloned()).collect();
-    second.dedup();
-    second.truncate(PATIENT_TRIES);
+    let others = order.iter().filter(|ep| Some(*ep) != prior.as_ref());
+    let mut second: Vec<String> = prior.iter().chain(others).take(PATIENT_TRIES).cloned().collect();
     // A quick pass that gives (almost) the full time needs no second one.
     if quick + Duration::from_secs(3) >= full {
         second.clear();
@@ -965,7 +1008,7 @@ pub fn find_endpoint(
             break;
         }
         let started = Instant::now();
-        let waited = wait_within(&Limits { quick: &|| *patience, full }, stop);
+        let waited = wait_within(&Limits { quick: &|| *patience, full, yields }, stop);
         if waited == Waited::Connected {
             crate::log!("WARP connected via {ep} after {:.1} s (the try took {:.1} s)",
                 started.elapsed().as_secs_f32(), try_started.elapsed().as_secs_f32());
@@ -974,6 +1017,11 @@ pub fn find_endpoint(
         }
         if waited == Waited::Stopped {
             continue; // reported at the top of the loop
+        }
+        if waited == Waited::TurnedOff {
+            crate::log!("WARP was turned off during the search; leaving it off");
+            end = Some(SearchEnd::TurnedOff);
+            break;
         }
         all_silent &= waited == Waited::Silent;
         crate::log!("WARP endpoint {ep} did not connect: {waited:?} (the try took {:.1} s); last status: {}",
@@ -1277,8 +1325,8 @@ fn keep_route(r: &Route, seen: &Seen, best_before: Option<u32>) -> bool {
 /// Reconnects WARP on a new route: off, the endpoint setting changed to another candidate and
 /// straight back to `endpoint` (WARP then takes a new local port: see above), on. Err if WARP
 /// refused to connect, or its endpoint didn't go back (then it stays off: not left on an
-/// address the user didn't choose); else whether it connected.
-fn reroll(endpoint: &str, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+/// address the user didn't choose); else how the wait for the connection ended.
+fn reroll(endpoint: &str, stop: &dyn Fn() -> bool) -> Result<Waited, String> {
     disconnect_and_wait(5);
     let away = candidates().into_iter().find(|c| c != endpoint).unwrap_or_default();
     log_failure(&format!("tunnel endpoint set {away}"), cmd(&["tunnel", "endpoint", "set", &away]));
@@ -1294,7 +1342,8 @@ fn reroll(endpoint: &str, stop: &dyn Fn() -> bool) -> Result<bool, String> {
         return Err(format!("WARP's endpoint reads {back:?} after putting back {endpoint}"));
     }
     connect()?;
-    Ok(wait_connected(30, stop))
+    let full = Duration::from_secs(30);
+    Ok(wait_within(&Limits { quick: &|| full, full, yields: true }, stop))
 }
 
 /// A route that is worth reconnecting for: what `check_route` found, for `settle_route`.
@@ -1373,7 +1422,13 @@ pub fn settle_route(from: Slow, progress: &mut dyn FnMut(usize), stop: &dyn Fn()
         // rather than leaving WARP off.
         let mut up = false;
         for _ in 0..2 {
-            up = reroll(&endpoint, stop)?;
+            let waited = reroll(&endpoint, stop)?;
+            if waited == Waited::TurnedOff {
+                crate::log!("WARP route: WARP was turned off meanwhile; leaving it off");
+                seen.save();
+                return Ok(None);
+            }
+            up = waited == Waited::Connected;
             if up || stop() {
                 break;
             }
@@ -2018,6 +2073,11 @@ mod tests {
         }
         assert_eq!(stage(r#""SomethingNew""#).1, Stage::Unknown);
         assert_eq!(parse_status(r#"{"status":"Connecting"}"#).unwrap().1, Stage::Unknown);
+        // Turned off by someone, or off for a moment by itself.
+        for off in [r#"{"status":"Disconnected","reason":"Manual"}"#, r#"{"status":"Disconnected","reason":null}"#, r#"{"status":"Disconnected"}"#] {
+            assert_eq!(parse_status(off).unwrap().1, Stage::TurnedOff, "{off}");
+        }
+        assert_eq!(parse_status(r#"{"status":"Disconnected","reason":"SettingsChanged"}"#).unwrap().1, Stage::Unknown);
     }
 
     #[test]
