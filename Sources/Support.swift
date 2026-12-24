@@ -34,13 +34,16 @@ enum Log {
 
 // MARK: - Processes
 
-/// Runs a command to completion and returns (exit status, stdout+stderr).
+/// Runs a command to completion and returns (exit status, stdout+stderr). Ended after `limit`
+/// seconds (status -1): a program whose service hangs (warp-cli waits on WARP's) must not hold up
+/// whoever asked, or nothing would be read again until Splitwire restarts.
 @discardableResult
-func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
+func run(_ path: String, _ args: [String], limit: TimeInterval = 120) -> (status: Int32, out: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = Pipe()
+    p.standardInput = FileHandle.nullDevice
     p.standardOutput = pipe
     p.standardError = pipe
     // Not waitUntilExit(): it spins the run loop, so queued main-queue blocks and timers
@@ -48,8 +51,15 @@ func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
     let done = DispatchSemaphore(value: 0)
     p.terminationHandler = { _ in done.signal() }
     do { try p.run() } catch { return (-1, "\(error)") }
+    let killer = DispatchWorkItem { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+    let started = Clock.now
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limit, execute: killer)
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     done.wait()
+    killer.cancel()
+    if p.terminationReason == .uncaughtSignal, Clock.now - started >= limit {
+        return (-1, "no answer within \(Int(limit)) s")
+    }
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
 }
 
@@ -257,15 +267,31 @@ func normalizeHost(_ raw: String) -> String? {
 }
 
 /// Opens https://host with curl, through the SOCKS port if given, and sorts the result:
-/// any HTTP answer = pass; reset/timeout after the TLS hello = blocked;
+/// any HTTP answer = pass (also when the rest of it then took too long, on a slow link);
+/// reset/timeout after the TLS hello = blocked;
 /// DNS or TCP failure = unreachable (an IP block or no network, which splitting can't fix).
+/// Only its headers are asked for (HEAD): that is all the verdict needs, and on a slow link the
+/// whole front page of six sites at once is a lot. A server that drops HEAD requests gets a GET.
 func probe(_ host: String, socksPort: Int?) -> SiteResult {
+    var r = openSite(host, socksPort: socksPort, head: true)
+    if r.status == 52 { r = openSite(host, socksPort: socksPort, head: false) }
+    return classify(host, status: r.status, out: r.out)
+}
+
+/// curl's (exit status, HTTP status) for https://host/.
+private func openSite(_ host: String, socksPort: Int?, head: Bool) -> (status: Int32, out: String) {
     var args = ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", "10"]
     if let p = socksPort { args += ["--socks5-hostname", "127.0.0.1:\(p)"] }
+    if head { args.append("--head") }
     args.append("https://\(host)/")
-    let r = run("/usr/bin/curl", args)
-    switch r.status {
-    case 0: return SiteResult(host: host, verdict: .pass, detail: "HTTP \(r.out)")
+    return run("/usr/bin/curl", args)
+}
+
+private func classify(_ host: String, status: Int32, out: String) -> SiteResult {
+    let answered = (Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 100
+    switch status {
+    case 0: return SiteResult(host: host, verdict: .pass, detail: "HTTP \(out)")
+    case 28 where answered: return SiteResult(host: host, verdict: .pass, detail: "HTTP \(out) (slow)")
     case 35, 56: return SiteResult(host: host, verdict: .blocked, detail: "connection reset after the TLS hello")
     case 28: return SiteResult(host: host, verdict: .blocked, detail: "no answer (timed out)")
     case 52: return SiteResult(host: host, verdict: .blocked, detail: "empty reply")
@@ -273,7 +299,7 @@ func probe(_ host: String, socksPort: Int?) -> SiteResult {
     case 7: return SiteResult(host: host, verdict: .unreachable, detail: "could not connect")
     case 97: return SiteResult(host: host, verdict: .unreachable, detail: "proxy could not connect (IP block or no network)")
     case 60: return SiteResult(host: host, verdict: .pass, detail: "server reached (certificate problem)")
-    default: return SiteResult(host: host, verdict: .blocked, detail: "curl error \(r.status)")
+    default: return SiteResult(host: host, verdict: .blocked, detail: "curl error \(status)")
     }
 }
 

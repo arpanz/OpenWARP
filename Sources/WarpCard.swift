@@ -66,24 +66,21 @@ struct WarpCard: Equatable {
 enum WarpTiming {
     static func minutes(_ seconds: Int) -> Int { max(1, (seconds + 59) / 60) }
     static func minutesText(_ m: Int) -> String { m == 1 ? "1 minute" : "\(m) minutes" }
-    /// One try: the wait for "Connected" (`Warp.tryTimeout`, 18 s) plus the warp-cli calls
-    /// around it (`Warp.tryOverhead`, 4 s): 22 s.
-    static var perTry: Int { Warp.tryTimeout + Warp.tryOverhead }
-
-    /// The longest a connect can take: one try, then a full search. "up to 7 minutes".
+    /// About the longest a connect takes: one try, then a full search. "up to 5 minutes".
     static func connectUpTo(n: Int = Warp.searchTries) -> String {
-        "up to " + minutesText(minutes(perTry + n * perTry))
+        "up to " + minutesText(minutes(Int(Warp.tryTimeout + Warp.tryOverhead + Warp.timeLeft(i: 0, tries: n))))
     }
 
-    /// Time left in a search at address `i` of `n` (`i` 0: before the first).
-    static func left(i: Int, n: Int) -> String {
-        let s = max(0, n - max(i, 1) + 1) * perTry
+    /// Time left in a search at address `i` of `n` (`i` 0: before the first). `left`: from the
+    /// search itself, once it has measured the network; else an estimate.
+    static func left(i: Int, n: Int, left: TimeInterval? = nil) -> String {
+        let s = Int(left ?? Warp.timeLeft(i: i, tries: n))
         return s <= 60 ? "Less than a minute left" : "Up to \(minutesText(minutes(s))) left"
     }
 
-    /// A search on its own (the "Try other addresses" button). "Up to 6 minutes".
+    /// A search on its own (the "Try other addresses" button). "Up to 5 minutes".
     static func searchUpTo(n: Int = Warp.searchTries) -> String {
-        "Up to " + minutesText(minutes(n * perTry))
+        "Up to " + minutesText(minutes(Int(Warp.timeLeft(i: 0, tries: n))))
     }
 }
 
@@ -95,17 +92,17 @@ extension WarpActivity {
         case .connecting(let saved, _):
             let first = saved ? "Trying the address that worked last time." : "Trying WARP's own addresses."
             return ("Connecting…", "\(first) On a network that blocks WARP this can take \(WarpTiming.connectUpTo()). You can close this panel.", .indeterminate)
-        case .trying(let i, let n, _) where i < 1:
-            return ("Connecting…", "Looking for an address that works… \(WarpTiming.left(i: i, n: n)). \(slow)", .indeterminate)
-        case .trying(let i, let n, _):
-            return ("Connecting…", "Trying other addresses: \(i) of \(n). \(WarpTiming.left(i: i, n: n)). \(slow)",
+        case .trying(let i, let n, _, let left) where i < 1:
+            return ("Connecting…", "Looking for an address that works… \(WarpTiming.left(i: i, n: n, left: left)). \(slow)", .indeterminate)
+        case .trying(let i, let n, _, let left):
+            return ("Connecting…", "Trying other addresses: \(i) of \(n). \(WarpTiming.left(i: i, n: n, left: left)). \(slow)",
                     .fraction(n > 0 ? Double(i) / Double(n) : 0))
         case .finishingSetup:
             return ("Finishing WARP's setup…", "A one-time step so WARP also works on networks that block it. It can take up to a minute, and WARP may turn off and on.", .indeterminate)
         case .reconnecting:
             return ("Finishing WARP's setup…", "Turning WARP back on…", .indeterminate)
         case .route(let i, let n):
-            return ("Finding a faster route…", "WARP is on. Checking for a faster route: \(i) of \(n). A few seconds each.", .indeterminate)
+            return ("Finding a faster route…", "WARP works. Splitwire reconnects it to find a faster route: \(i) of up to \(n). A second or two each.", .indeterminate)
         case .restoringSettings:
             return ("Finishing WARP's setup…", "Putting WARP's own settings back…", .indeterminate)
         case .turningOff:
@@ -117,8 +114,8 @@ extension WarpActivity {
     var stepLine: String {
         switch self {
         case .connecting: return "Connecting…"
-        case .trying(let i, _, _) where i < 1: return "Looking for an address that works…"
-        case .trying(let i, let n, _): return "Connecting… Trying other addresses: \(i) of \(n). \(WarpTiming.left(i: i, n: n))."
+        case .trying(let i, _, _, _) where i < 1: return "Looking for an address that works…"
+        case .trying(let i, let n, _, let left): return "Connecting… Trying other addresses: \(i) of \(n). \(WarpTiming.left(i: i, n: n, left: left))."
         case .finishingSetup: return "Finishing WARP's setup…"
         case .turningOff: return "Turning off…"
         default: return text.body
@@ -197,7 +194,7 @@ extension AppModel {
             if let a = warpActivity {
                 c.activeStep = 2
                 // No time left here: step 2 already says how long.
-                if case .trying(let i, let n, _) = a, i >= 1 {
+                if case .trying(let i, let n, _, _) = a, i >= 1 {
                     c.activity = "Connecting… Trying other addresses: \(i) of \(n)."
                 } else {
                     c.activity = a.stepLine
@@ -333,7 +330,7 @@ extension AppModel {
         case "Connecting"?:
             return WarpCard(
                 situation: "W25", title: "WARP is trying to connect",
-                body: "If it isn't on within a minute, turn WARP off and on here. Splitwire then tries other addresses.",
+                body: "If it doesn't get through soon, Splitwire looks for another address by itself. You can also start that now.",
                 bar: .indeterminate,
                 secondary: .init(title: "Try other addresses", action: .find,
                                  help: "Looks for an address this network lets through. \(WarpTiming.searchUpTo())."),
@@ -366,7 +363,7 @@ extension AppModel {
         if !warpInstalled { warp = "WARP is off" }
         else if let a = warpActivity {
             switch a {
-            case .trying(let i, let n, _) where i >= 1: warp = "WARP connecting (address \(i) of \(n))"
+            case .trying(let i, let n, _, _) where i >= 1: warp = "WARP connecting (address \(i) of \(n))"
             case .finishingSetup, .reconnecting, .restoringSettings: warp = "finishing WARP's setup"
             case .route(let i, let n): warp = "WARP finding a faster route (\(i) of \(n))"
             case .turningOff: warp = "WARP turning off"

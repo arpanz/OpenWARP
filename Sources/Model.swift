@@ -144,7 +144,8 @@ enum WarpActivity: Equatable {
     /// The first try (up to `Warp.tryTimeout` s), on the saved address or WARP's own ones.
     case connecting(saved: Bool, started: Date)
     /// Address `i` of `n` in the search; `i` is 0 before the first one ("Looking for…").
-    case trying(i: Int, n: Int, started: Date)
+    /// `left`: the most seconds the rest can take, once the network was measured.
+    case trying(i: Int, n: Int, started: Date, left: TimeInterval? = nil)
     /// Getting WARP the key it needs on networks that block it ("Finishing WARP's setup…").
     case finishingSetup
     /// Turning WARP back on after that step.
@@ -283,6 +284,45 @@ struct WarpResume: Equatable {
     }
 }
 
+/// Getting a WARP unstuck that is meant to be on but sits at "Connecting": the network changed, or
+/// began to block the address it is on. WARP alone redials that address for good; Splitwire then
+/// looks for one that works, as the user could with "Try other addresses". Only for a WARP that
+/// Splitwire turned on or gave its address, and not while `WarpResume` is armed (it does the same
+/// job then). In memory only. Same as `heal_tick` in windows/core/src/controller.rs.
+struct WarpHeal: Equatable {
+    /// How long WARP must read "Connecting" in a row before a search: the first time, then after
+    /// each search that found nothing. (A working address can take more than 14 s on a slow link.)
+    static let waits: [TimeInterval] = [25, 2 * 60, 5 * 60, 15 * 60]
+
+    /// Splitwire turned WARP on, and it hasn't been turned off since.
+    var ours = false
+    /// Since when WARP has read "Connecting", with nothing of ours running.
+    var since: Date?
+    /// Searches started since WARP was last on, or the network last changed.
+    var tries = 0
+    /// This Mac's address on the network then.
+    var net: String?
+
+    /// One status read. True when a search is due. `net`: this Mac's IPv4 address, nil without a
+    /// network. `blocked`: something else comes first (a WARP job, the download, the resume, the
+    /// hotspot card).
+    mutating func due(status: String?, endpoint: String?, net: String?, blocked: Bool, now: Date) -> Bool {
+        if blocked { since = nil; return false }
+        if status == "Connected" { since = nil; tries = 0 }
+        if status == "Disconnected" { self = WarpHeal() } // off is off
+        // An address of ours: WARP may have been started with it before Splitwire was.
+        let mine = ours || endpoint.map(Endpoints.candidates.contains) == true
+        guard status == "Connecting", let net, mine else { since = nil; return false }
+        if net != self.net { self.net = net; since = nil; tries = 0 }
+        let from = since ?? now
+        since = from
+        guard now.timeIntervalSince(from) >= Self.waits[min(tries, Self.waits.count - 1)] else { return false }
+        tries += 1
+        since = nil
+        return true
+    }
+}
+
 /// Which way the last test-site check went.
 enum CheckPath: Equatable { case bypass, warp }
 
@@ -333,6 +373,8 @@ final class AppModel: ObservableObject {
     @Published var sentToHotspot = false
     /// Turning WARP on again by itself after the hotspot step (the controller runs it).
     @Published var warpResume = WarpResume()
+    /// Getting WARP unstuck by itself (`WarpHeal`).
+    var warpHeal = WarpHeal()
     /// Searches in a row this session that found no address; reset when WARP connects.
     @Published var noAddressCount = 0
     /// "Get Cloudflare WARP": downloading its installer, or the installer was opened.

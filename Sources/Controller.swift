@@ -37,6 +37,8 @@ final class Controller {
     private var updateTimer: Timer?
     private var updateRunning = false
     private var warpRefreshing = false
+    /// A read is coming soon, because WARP is trying to connect.
+    private var warpReadSoon = false
     /// Bumped when a WARP job starts and ends, so a status read from before that doesn't
     /// clear what the job reported.
     private var warpJobSerial = 0
@@ -545,9 +547,8 @@ final class Controller {
         warpRefreshing = true
         let serial = warpJobSerial
         DispatchQueue.global(qos: .userInitiated).async {
-            let st = Warp.statusAndReason()
-            let readSettings = endpoint || st?.status == "Connected"
-            let info = readSettings ? Warp.settingsInfo() : nil
+            let (st, info) = Warp.look(settings: endpoint)
+            let net = st?.status == "Connecting" ? Warp.localIPv4() : nil
             DispatchQueue.main.async {
                 let m = self.model
                 self.warpRefreshing = false
@@ -575,7 +576,18 @@ final class Controller {
                     if m.warpProblem != nil { m.warpProblem = nil }
                     if m.hotspotTrip { self.cameOnAfterTrip() }
                 }
-                if serial == self.warpJobSerial { self.considerResume(st?.status) }
+                if serial == self.warpJobSerial {
+                    self.considerResume(st?.status)
+                    self.considerHeal(st?.status, net: net)
+                }
+                // WARP is trying to connect: soon again, also with the panel closed.
+                if st?.status == "Connecting", self.warpTimer == nil, !self.warpReadSoon {
+                    self.warpReadSoon = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        self.warpReadSoon = false
+                        self.refreshWarp(endpoint: false)
+                    }
+                }
                 // Connected, so Cloudflare is reachable: the time to get a fresh WARP a WireGuard key.
                 if st?.status == "Connected", !wasConnected, m.warpActivity == nil {
                     DispatchQueue.global(qos: .utility).async {
@@ -659,7 +671,51 @@ final class Controller {
                 guard m.warpResume.armed, m.warpActivity == nil, self.warpDownload == nil else { return }
                 m.warpResume.fired()
                 Log.write("WARP auto-resume: WARP is \(status ?? "not answering") after the one-time setup; searching (attempt \(WarpResume.attempts - m.warpResume.left) of \(WarpResume.attempts))")
-                self.runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), user: false, resume: true) { job in self.search(job) }
+                self.runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), user: false, resume: true, turnsOn: true) { job in self.search(job) }
+            }
+        }
+    }
+
+    /// Main, after each status read that no job made stale: WARP is stuck at "Connecting"
+    /// (`WarpHeal.due`): search for an address that works, if this network reaches the internet
+    /// at all and WARP's key works with WireGuard. If the search finds nothing, WARP goes back to
+    /// trying by itself, as it was, and no problem is shown.
+    func considerHeal(_ status: String?, net: String?, now: Date = Date()) {
+        let m = model
+        let blocked = m.warpActivity != nil || warpDownload != nil || m.warpResume.armed || m.needsHotspot
+        guard m.warpHeal.due(status: status, endpoint: m.warpEndpoint, net: net, blocked: blocked, now: now) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let link = Link.measure()
+            guard link.rtt != nil else {
+                Log.write("WARP is stuck at Connecting, but nothing answers on this network (no internet, or a sign-in page); looking again later")
+                return
+            }
+            guard Warp.keyKind() == .wireGuard else {
+                Log.write("WARP is stuck at Connecting, but its key isn't a WireGuard one; leaving it")
+                return
+            }
+            DispatchQueue.main.async {
+                // It may have come on, or been turned off, meanwhile.
+                guard m.warpStatus == "Connecting", m.warpActivity == nil, self.warpDownload == nil else { return }
+                Log.write("WARP is stuck at Connecting; looking for an address that works")
+                self.runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), user: false, turnsOn: true) { job in
+                    guard let failure = self.search(job, link: link, justFailed: true) else { return nil }
+                    Log.write("no address works on this network now (\(failure)); WARP keeps trying by itself")
+                    return Warp.connect()
+                }
+            }
+        }
+    }
+
+    /// Main. WARP has just been turned on: look whether its route is a slow one, while it is
+    /// already in use. Only if a faster one is likely does WARP reconnect.
+    private func fasterRoute() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let slow = Warp.checkRoute() else { return }
+            DispatchQueue.main.async {
+                self.runWarp(.route(i: 2, n: Warp.routeTries), user: false) { job in
+                    Warp.settleRoute(slow, progress: { i, n in job.progress(.route(i: i, n: n)) })
+                }
             }
         }
     }
@@ -775,34 +831,43 @@ final class Controller {
     }
 
     /// Connects as WARP is set up (the saved endpoint override, or WARP's own addresses); if
-    /// that doesn't connect within `Warp.tryTimeout` (18 s), searches for a working endpoint.
-    /// Trying WARP's own addresses first means an open network never gets the override.
+    /// that doesn't connect (within `Warp.tryTimeout` at most), searches for a working endpoint.
+    /// Trying WARP's own addresses first means an open network never gets the override. WARP is
+    /// asked to connect at once; what it is set to, and how slow this network is, are read
+    /// meanwhile.
     func warpConnect() {
-        runWarp(.connecting(saved: model.warpEndpoint != nil, started: Date())) { job in self.connectJob(job) }
+        runWarp(.connecting(saved: model.warpEndpoint != nil, started: Date()), turnsOn: true) { job in self.connectJob(job) }
     }
 
     /// nil when WARP connected, else why not.
     private func connectJob(_ job: WarpJob) -> Warp.Failure? {
+        let started = Date()
+        let link = Link.Measuring()
+        let (refused, setup) = Warp.connectAndRead()
+        let saved = setup.endpoint != nil
+        let how = saved ? "with the saved endpoint" : "on its own addresses"
         // Set to WireGuard (by an earlier search) with a MASQUE key, WARP dials MASQUE and
         // can't get through where the search found WireGuard was needed. Re-key now: on a
         // network that reaches Cloudflare (a hotspot) this succeeds, even though there the
-        // plain connect below would work over MASQUE and no search would run. A WARP still on
+        // plain connect would work over MASQUE and no search would run. A WARP still on
         // MASQUE is left as it is.
         var noKey: String?
-        if Warp.protocolIsWireGuard {
-            switch Warp.ensureWireGuardKey(progress: job.progress) {
+        if setup.needsKey {
+            switch Warp.ensureWireGuardKey(progress: job.progress) { // turns WARP off first
             case .failed(let detail): noKey = detail
             case .rekeyed, .notNeeded: job.confirmSetup()
             }
+            job.progress(.connecting(saved: saved, started: started))
+            if let refused = Warp.connect() { return refused }
+        } else {
+            if let refused { return refused }
+            job.progress(.connecting(saved: saved, started: started))
+            if setup.settled { job.confirmSetup() }
         }
-        let saved = Warp.endpointOverride() != nil
-        let how = saved ? "with the saved endpoint" : "on its own addresses"
-        let started = Date()
-        job.progress(.connecting(saved: saved, started: started))
-        if let refused = Warp.connect() { return refused }
-        if Warp.waitConnected(Warp.tryTimeout) {
+        if Warp.waitFirstTry(wireGuard: setup.settled, link: link) {
             Log.write("WARP connected \(how) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
-            return self.rekeyIfFresh(job) ?? Warp.settleRoute(progress: { i, n in job.progress(.route(i: i, n: n)) })
+            if let ep = setup.endpoint { Endpoints.remember(ep) }
+            return setup.settled ? nil : self.rekeyIfFresh(job)
         }
         if let noKey {
             // Without a WireGuard key every endpoint fails the same way.
@@ -810,8 +875,8 @@ final class Controller {
             Warp.disconnect() // not left dialing MASQUE at addresses that don't answer
             return .noKey(noKey)
         }
-        Log.write("WARP did not connect \(how); searching")
-        return self.search(job)
+        Log.write("WARP did not connect \(how) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s; searching")
+        return self.search(job, link: link.result, justFailed: saved)
     }
 
     /// WARP has just connected, so Cloudflare is reachable: if it's a free WARP on Cloudflare's
@@ -851,21 +916,25 @@ final class Controller {
     }
 
     func warpFind() {
-        runWarp(.trying(i: 0, n: Warp.searchTries, started: Date())) { job in self.search(job) }
+        runWarp(.trying(i: 0, n: Warp.searchTries, started: Date()), turnsOn: true) { job in self.search(job) }
     }
 
     func warpDisconnect() {
         runWarp(.turningOff) { _ in Warp.disconnect(); return nil }
     }
 
-    /// nil when an endpoint got through, else why not.
-    private func search(_ job: WarpJob) -> Warp.Failure? {
+    /// nil when an endpoint got through, else why not. `link`: this network, if it was measured
+    /// just now; `justFailed`: WARP was on its saved address until now and didn't connect.
+    private func search(_ job: WarpJob, link: Link? = nil, justFailed: Bool = false) -> Warp.Failure? {
         // The search uses WireGuard: without a WireGuard key no endpoint can work.
         if case .failed(let detail) = Warp.ensureWireGuardKey(progress: job.progress) { return .noKey(detail) }
         job.confirmSetup()
         let started = Date()
-        switch Warp.findEndpoint(maxTries: Warp.searchTries, progress: { i, n in job.progress(.trying(i: i, n: n, started: started)) }) {
-        case .success: return Warp.settleRoute(progress: { i, n in job.progress(.route(i: i, n: n)) })
+        let found = Warp.findEndpoint(maxTries: Warp.searchTries, link: link, justFailed: justFailed) { p in
+            job.progress(.trying(i: p.i, n: p.n, started: started, left: p.left))
+        }
+        switch found {
+        case .success: return nil
         case .failure(let f): return f
         }
     }
@@ -873,8 +942,9 @@ final class Controller {
     /// Runs a WARP job off the main thread; `body` returns nil on success, else why not.
     /// `user`: the user started it (a click), so an earlier notice goes, and Splitwire no longer
     /// turns WARP on by itself. Splitwire's own automatic steps leave both alone. `resume`: an
-    /// attempt to turn WARP on again by itself (`WarpResume`).
-    private func runWarp(_ start: WarpActivity, user: Bool = true, resume: Bool = false, _ body: @escaping (WarpJob) -> Warp.Failure?) {
+    /// attempt to turn WARP on again by itself (`WarpResume`). `turnsOn`: the job turns WARP on, so
+    /// after it its route is looked at.
+    private func runWarp(_ start: WarpActivity, user: Bool = true, resume: Bool = false, turnsOn: Bool = false, _ body: @escaping (WarpJob) -> Warp.Failure?) {
         guard model.warpActivity == nil else { return }
         let m = model
         let trip = m.keepsSetupKey // before a click clears the notice and the resume
@@ -896,11 +966,20 @@ final class Controller {
             } })
         DispatchQueue.global(qos: .userInitiated).async {
             let failure = body(job)
+            // Read before the job ends, so the card goes straight to how WARP is now.
+            let st = Warp.statusAndReason()
             DispatchQueue.main.async {
+                let wasTunnel = m.warpTunnels
                 m.warpActivity = nil
+                m.warpStatus = st?.status
+                m.warpStatusReason = st?.reason
+                if m.warpTunnels != wasTunnel, m.phase != .on { self.resetChecks() }
                 self.warpJobSerial += 1
                 self.warpJobEnded(failure, resume: resume, doneShown: doneShown.on)
+                if turnsOn, failure == nil { m.warpHeal.ours = true }
+                m.warpHeal.since = nil
                 self.refreshWarp()
+                if turnsOn, failure == nil { self.fasterRoute() }
                 self.recheckHotspot()
             }
         }
