@@ -507,6 +507,7 @@ internal class Controller(private val context: Context) : SplitwireApi {
             WarpEngine.create(context).also {
                 warpEngine = it
                 it.setOnTunnelDown { enqueue { onWarpDown() } }
+                it.setWanted { prefs.wantOn }
             }
         } catch (e: Throwable) {
             Log.e(TAG, "WARP unavailable", e)

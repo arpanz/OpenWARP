@@ -49,7 +49,7 @@ import org.json.JSONObject
  * WireGuard through wireguard-android's [GoBackend] (one per process, so this is a singleton).
  *
  * Locking: [register], [up] and [findEndpoint] run one at a time ([opLock]); [down] doesn't
- * wait for them: it raises [stopRequested], which makes a running [up]/[findEndpoint] give up
+ * wait for them: it raises [stopSign], which makes a running [up]/[findEndpoint] give up
  * at its next check, and brings the tunnel down at once. The readers ([isUp],
  * [handshakeAgeSec], ...) never block.
  */
@@ -60,7 +60,8 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
     private val opLock = Any()
     /** Serialises GoBackend.setState between an operation and [down]. */
     private val stateLock = Any()
-    @Volatile private var stopRequested = false
+    private val stopSign = StopSign()
+    private val stopRequested get() = stopSign.up
     /** True while a tunnel we reported as up is meant to be up (for [onTunnelDown]). */
     @Volatile private var reporting = false
     @Volatile private var onTunnelDown: (() -> Unit)? = null
@@ -319,7 +320,7 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
     // ---- Tunnel ------------------------------------------------------------------------------
 
     override fun up(endpoint: String?, excludedApps: Set<String>, timeoutSec: Int): UpError? = synchronized(opLock) {
-        stopRequested = false
+        stopSign.start(follow = true)
         reporting = false
         val ep = endpoint ?: savedEndpoint() ?: Defaults.WARP_ENDPOINTS.first()
         val error = try {
@@ -337,8 +338,10 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         error
     }
 
+    override fun setWanted(wanted: () -> Boolean) { stopSign.wanted = wanted }
+
     override fun down() {
-        stopRequested = true
+        stopSign.raise()
         reporting = false
         try {
             setDown()
@@ -359,7 +362,7 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
     }
 
     override fun probeEndpoints(endpoints: List<String>): List<ProbeResult>? = synchronized(opLock) {
-        stopRequested = false
+        stopSign.start(follow = false)
         reporting = false
         probeLocked(endpoints)
     }
@@ -399,7 +402,7 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
             .orEmpty().filter { it.rttMs != null }.sortedBy { it.rttMs }.map { it.endpoint }.take(MAX_PROBED_TRIES)
 
     override fun heal(): Boolean = synchronized(opLock) {
-        stopRequested = false
+        stopSign.start(follow = true)
         val before = savedEndpoint()
         val r = relay.get()
         if (!isUp() || r == null) return false
@@ -453,7 +456,7 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
 
     override fun findEndpoint(excludedApps: Set<String>, progress: (WarpActivity) -> Unit): String? =
         synchronized(opLock) {
-            stopRequested = false
+            stopSign.start(follow = true)
             reporting = false
             searchError = null
             fun say(step: WarpActivity) = runCatching { progress(step) }.onFailure { Log.w(TAG, "progress callback failed", it) }

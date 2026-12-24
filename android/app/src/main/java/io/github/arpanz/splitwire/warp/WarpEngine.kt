@@ -95,6 +95,11 @@ interface WarpEngine {
      * Usually runs on the main thread: don't call blocking engine methods from it, post them.
      */
     fun setOnTunnelDown(listener: (() -> Unit)?) {}
+    /**
+     * Whether the user wants WARP on: [up], [findEndpoint] and [heal] ask it all the way through
+     * and give up when it says no, also if that came just before they began.
+     */
+    fun setWanted(wanted: () -> Boolean) {}
     /** Why the last [findEndpoint] gave up before trying every endpoint (e.g. consent lost); null if it didn't. */
     fun lastSearchError(): UpError? = null
 
