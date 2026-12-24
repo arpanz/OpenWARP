@@ -25,6 +25,7 @@ import com.wireguard.crypto.KeyPair
 import io.github.arpanz.splitwire.Defaults
 import io.github.arpanz.splitwire.WarpActivity
 import io.github.arpanz.splitwire.WarpIssue
+import java.io.Closeable
 import java.io.IOException
 import java.net.Inet6Address
 import java.util.concurrent.atomic.AtomicReference
@@ -178,46 +179,47 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
      *   ([TlsConn]), and only then tries a plain hello, on the resolved addresses. Split comes
      *   first because a plain hello that gets reset can make the filter block that server for
      *   a while.
+     * The connections are opened side by side, [API_GAP_MS] apart ([Race]), so a blocked address
+     * costs a moment and not its timeout; [body] goes out only on one that is through TLS, so
+     * Cloudflare gets it once.
      * The certificate is checked against the host name whatever the address, so a wrong
      * address can't pretend to be Cloudflare.
      */
     private fun post(url: String, body: String, net: Network?): Pair<Int, String> {
         val u = URL(url)
-        val resolved = try {
-            (net?.getAllByName(u.host) ?: InetAddress.getAllByName(u.host)).sortedBy { it is Inet6Address }
-        } catch (e: UnknownHostException) {
-            Log.i(TAG, "API DNS failed: $e; trying known addresses")
-            emptyList()
-        }
+        val resolved = resolve(u.host, net)
         val fallback = API_FALLBACK.map { InetAddress.getByName(it) }.filter { it !in resolved }
-        val start = SystemClock.elapsedRealtime()
-        val deadline = start + REGISTER_BUDGET_MS
-        // The split pass gets part of the budget, so the plain pass always gets a turn (some
-        // middleboxes might drop a fragmented hello and pass a whole one).
-        val splitDeadline = start + SPLIT_BUDGET_MS
         var last: IOException? = null
         var refused: Pair<Int, String>? = null
-        var timeoutsInARow = 0
-        for ((addr, split) in (resolved + fallback).map { it to true } + resolved.map { it to false }) {
-            val now = SystemClock.elapsedRealtime()
-            if (now > deadline) break
-            if (split && (now > splitDeadline || timeoutsInARow >= 3)) continue
-            val how = if (split) " (split hello)" else ""
-            try {
-                val answer = exchange(u, addr, body, split, net, deadline)
-                timeoutsInARow = 0
-                // An edge address may answer for itself (403, 421, 5xx) without reaching the API.
-                if (answer.first == 403 || answer.first == 421 || answer.first == 429 || answer.first >= 500) {
-                    Log.i(TAG, "API ${addr.hostAddress}$how: HTTP ${answer.first}")
-                    refused = answer
-                    continue
+        // The plain pass always gets a turn: some middleboxes might drop a fragmented hello and
+        // pass a whole one.
+        for ((addresses, split) in listOf(resolved + fallback to true, resolved to false)) {
+            val deadline = SystemClock.elapsedRealtime() + PASS_BUDGET_MS
+            val race = Race(API_GAP_MS, addresses.map { addr -> { opened: (Closeable) -> Unit -> open(u, addr, split, net, opened) } })
+            race.use {
+                while (true) {
+                    val conn = race.take(deadline - SystemClock.elapsedRealtime()) ?: break
+                    val how = "${conn.addr.hostAddress}${if (split) " (split hello)" else ""}"
+                    try {
+                        val answer = conn.use { it.exchange(u, body) }
+                        // An edge address may answer for itself (403, 421, 5xx) without reaching the API.
+                        if (answer.first == 403 || answer.first == 421 || answer.first == 429 || answer.first >= 500) {
+                            Log.i(TAG, "API $how: HTTP ${answer.first}")
+                            refused = answer
+                            continue
+                        }
+                        Log.i(TAG, "API answered via $how")
+                        return answer
+                    } catch (e: IOException) {
+                        Log.i(TAG, "API $how: $e")
+                        last = e
+                    }
                 }
-                Log.i(TAG, "API answered via ${addr.hostAddress}$how")
-                return answer
-            } catch (e: IOException) {
-                Log.i(TAG, "API ${addr.hostAddress}$how: $e")
-                if (e is SocketTimeoutException) timeoutsInARow++ else timeoutsInARow = 0
-                last = e
+                when (val e = race.lastError) {
+                    null -> if (addresses.isNotEmpty() && last == null) last = SocketTimeoutException("no answer from ${u.host}")
+                    is IOException -> last = e
+                    else -> throw e
+                }
             }
         }
         refused?.let { return it }
@@ -225,22 +227,51 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         throw last ?: IOException("no address for ${u.host}")
     }
 
-    private fun exchange(u: URL, addr: InetAddress, body: String, split: Boolean, net: Network?, deadline: Long): Pair<Int, String> {
-        /** [ms], but not past the deadline (at least 1 s, so an attempt can still start). */
-        fun upTo(ms: Int) = minOf(ms.toLong(), deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1_000L).toInt()
-        Socket().use { sock ->
-            net?.bindSocket(sock)
-            sock.connect(InetSocketAddress(addr, 443), upTo(CONNECT_TIMEOUT_MS))
-            sock.soTimeout = upTo(HANDSHAKE_TIMEOUT_MS)
-            val tls = TlsConn(sock, u.host, tls12, split)
-            tls.handshake()
-            sock.soTimeout = upTo(READ_TIMEOUT_MS)
+    /** [host]'s addresses, IPv4 first; none if DNS fails or takes longer than [DNS_WAIT_MS] (blocked DNS can take half a minute to say so). */
+    private fun resolve(host: String, net: Network?): List<InetAddress> {
+        val found = CompletableFuture<List<InetAddress>>()
+        Thread({
+            try {
+                found.complete((net?.getAllByName(host) ?: InetAddress.getAllByName(host)).sortedBy { it is Inet6Address })
+            } catch (e: Exception) {
+                found.completeExceptionally(e)
+            }
+        }, "warp-api-dns").apply { isDaemon = true }.start()
+        return try {
+            found.get(DNS_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i(TAG, "API DNS failed: $e; trying known addresses")
+            emptyList()
+        }
+    }
+
+    /** A TLS connection to the API, ready for a request. */
+    private class ApiConn(val addr: InetAddress, private val sock: Socket, private val tls: TlsConn) : Closeable by tls {
+        fun exchange(u: URL, body: String): Pair<Int, String> {
+            sock.soTimeout = READ_TIMEOUT_MS
             val payload = body.toByteArray()
             val head = "POST ${u.file} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: $USER_AGENT\r\n" +
                 "CF-Client-Version: $CLIENT_VERSION\r\nContent-Type: application/json; charset=UTF-8\r\n" +
                 "Content-Length: ${payload.size}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             tls.write(head.toByteArray() + payload)
-            return tls.use { parseHttpResponse(it.readAll()) }
+            return parseHttpResponse(tls.readAll())
+        }
+    }
+
+    private fun open(u: URL, addr: InetAddress, split: Boolean, net: Network?, opened: (Closeable) -> Unit): ApiConn {
+        val sock = Socket()
+        opened(sock)
+        try {
+            net?.bindSocket(sock)
+            sock.connect(InetSocketAddress(addr, 443), CONNECT_TIMEOUT_MS)
+            sock.soTimeout = HANDSHAKE_TIMEOUT_MS
+            return ApiConn(addr, sock, TlsConn(sock, u.host, tls12, split).apply { handshake() })
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            Log.i(TAG, "API ${addr.hostAddress}${if (split) " (split hello)" else ""}: $e")
+            throw e
         }
     }
 
@@ -333,19 +364,21 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         probeLocked(endpoints)
     }
 
-    /** Tunnel down, then [EndpointProbe]. Call with [opLock] held. */
-    private fun probeLocked(endpoints: List<String>): List<ProbeResult>? {
+    /** Tunnel down (unless [aroundTunnel]), then [EndpointProbe]. Call with [opLock] held. */
+    private fun probeLocked(endpoints: List<String>, quick: Boolean = false, aroundTunnel: Boolean = false): List<ProbeResult>? {
         val profile = loadProfile() ?: return null
         return try {
-            setDown()
-            waitForOldVpn()
+            if (!aroundTunnel) {
+                setDown()
+                waitForOldVpn(settle = false)
+            }
             if (stopRequested) return null
             val probe = EndpointProbe(
                 Key.fromBase64(profile.privateKey).bytes,
                 Key.fromBase64(profile.peerPublicKey).bytes,
                 WarpRelay.reservedBytes(profile.clientId),
             )
-            probe.run(endpoints) { stopRequested }.takeUnless { stopRequested }
+            probe.run(endpoints, quick, insideVpn = aroundTunnel) { stopRequested }.takeUnless { stopRequested }
         } catch (e: Exception) {
             Log.e(TAG, "probe failed", e)
             null
@@ -360,7 +393,65 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         return if (recent != null && path.error == null) path.copy(error = recent.second) else path
     }
 
-    override fun findEndpoint(excludedApps: Set<String>, maxTries: Int, progress: (WarpActivity) -> Unit): String? =
+    /** The endpoints that answered a quick ping, fastest first; the saved one is pinged first. */
+    private fun answering(aroundTunnel: Boolean): List<String> =
+        probeLocked((listOfNotNull(savedEndpoint()) + Defaults.SEARCH_ENDPOINTS).distinct(), quick = true, aroundTunnel = aroundTunnel)
+            .orEmpty().filter { it.rttMs != null }.sortedBy { it.rttMs }.map { it.endpoint }.take(MAX_PROBED_TRIES)
+
+    override fun heal(): Boolean = synchronized(opLock) {
+        stopRequested = false
+        val before = savedEndpoint()
+        val r = relay.get()
+        if (!isUp() || r == null) return false
+        val old = r.target
+        for (ep in answering(aroundTunnel = true).take(HEAL_TRIES)) {
+            if (stopRequested || !isUp()) return false
+            Log.i(TAG, "heal: from $before to $ep")
+            r.target = EndpointProbe.parse(ep) ?: continue
+            // WireGuard tries a handshake every 5 s, and at once when it had given up and there is
+            // something to send again: [answers] sends something.
+            val until = SystemClock.elapsedRealtime() + HEAL_WAIT_MS
+            while (!stopRequested && SystemClock.elapsedRealtime() < until) {
+                val answered = answers()
+                if (!isUp()) return false
+                if (answered) {
+                    saveEndpoint(ep)
+                    return true
+                }
+            }
+        }
+        r.target = old
+        false
+    }
+
+    override fun traffic(): Pair<Long, Long>? {
+        val b = backend ?: return null
+        val key = peerKey ?: return null
+        return try {
+            b.getStatistics(tunnel).peer(key)?.let { it.rxBytes() to it.txBytes() }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    override fun answers(): Boolean {
+        val before = traffic() ?: return true // down: not this function's business
+        // This app is inside the tunnel, so an ordinary socket goes through it.
+        val connected = try {
+            Socket().use { it.connect(InetSocketAddress(InetAddress.getByName(WarpProfile.DNS.first()), 443), ANSWER_WAIT_MS) }
+            true
+        } catch (e: SocketTimeoutException) {
+            false
+        } catch (e: IOException) {
+            Thread.sleep(500) // refused at once (no route): not a busy loop for whoever asks again
+            false
+        }
+        return connected || (traffic() ?: return true).first > before.first
+    }
+
+    override fun warm() { synchronized(opLock) { if (loadProfile() != null) backend() } }
+
+    override fun findEndpoint(excludedApps: Set<String>, progress: (WarpActivity) -> Unit): String? =
         synchronized(opLock) {
             stopRequested = false
             reporting = false
@@ -391,11 +482,10 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
                     return null
                 }
                 // First a quick ping of many endpoints at once; then a tunnel through the fastest few.
-                say(WarpActivity.Testing(Defaults.PROBE_ENDPOINTS.size))
-                val answered = probeLocked(Defaults.PROBE_ENDPOINTS).orEmpty()
-                    .filter { it.rttMs != null }.sortedBy { it.rttMs }.map { it.endpoint }.take(MAX_PROBED_TRIES)
+                say(WarpActivity.Testing(Defaults.SEARCH_ENDPOINTS.size))
+                val answered = answering(aroundTunnel = false)
                 // Then the slow way, one by one, for whatever the ping didn't settle.
-                val rest = Defaults.WARP_ENDPOINTS.take(maxTries).filter { it !in answered }
+                val rest = Defaults.WARP_ENDPOINTS.filter { it !in answered }
                 val steps = answered + rest
                 for ((i, ep) in steps.withIndex()) {
                     if (stopRequested) break
@@ -473,17 +563,19 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         }
         peerKey = config.peers.first().publicKey
 
-        val deadline = SystemClock.elapsedRealtime() + timeoutSec * 1000L
+        val started = SystemClock.elapsedRealtime()
         while (true) {
             if (stopRequested) { setDown(); return UpError(UpError.Kind.STOPPED, CANCELLED) }
             if (!isUp()) { closeRelay(); return UpError(UpError.Kind.TUNNEL_CLOSED, TUNNEL_CLOSED) }
             val stats = try { b.getStatistics(tunnel).peer(config.peers.first().publicKey) } catch (e: Exception) { null }
             if (stats != null && (stats.latestHandshakeEpochMillis() > 0 || stats.rxBytes() > 0)) {
-                Log.i(TAG, "Handshake with $endpoint (rx ${stats.rxBytes()} B)")
+                Log.i(TAG, "Handshake with $endpoint after ${SystemClock.elapsedRealtime() - started} ms (rx ${stats.rxBytes()} B)")
                 return null
             }
-            if (SystemClock.elapsedRealtime() >= deadline) break
-            Thread.sleep(POLL_MS)
+            val waited = SystemClock.elapsedRealtime() - started
+            if (waited >= timeoutSec * 1000L) break
+            // An open network answers in a round trip: look often at first, then less.
+            Thread.sleep(if (waited < 2_000) POLL_FAST_MS else POLL_MS)
         }
         setDown()
         return UpError(UpError.Kind.NO_REPLY, "$NO_HANDSHAKE with $endpoint in $timeoutSec s (blocked by address?)")
@@ -543,8 +635,11 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         }
     }
 
-    /** After a recent DOWN, waits (≤ 3 s) for the old VPN network to disappear, then a little more. */
-    private fun waitForOldVpn() {
+    /**
+     * After a recent DOWN, waits (≤ 3 s) for the old VPN network to disappear, then a little more
+     * ([settle]: for the next UP, whose service must not be the one that is still closing).
+     */
+    private fun waitForOldVpn(settle: Boolean = true) {
         if (lastDownAt == 0L || SystemClock.elapsedRealtime() - lastDownAt > SETTLE_WINDOW_MS) return
         val cm = app.getSystemService(ConnectivityManager::class.java)
         val deadline = SystemClock.elapsedRealtime() + 3000
@@ -557,9 +652,9 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
                 break
             }
             if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) break
-            Thread.sleep(100)
+            Thread.sleep(25)
         }
-        Thread.sleep(300)
+        if (settle && SystemClock.elapsedRealtime() - lastDownAt < SETTLED_MS) Thread.sleep(300)
     }
 
     private fun lastHandshakeMillis(): Long? {
@@ -600,10 +695,11 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 15_000
-        /** All registration attempts together stop starting new ones after this. */
-        private const val REGISTER_BUDGET_MS = 75_000L
-        /** Split-hello attempts stop after this, leaving the rest for plain ones. */
-        private const val SPLIT_BUDGET_MS = 40_000L
+        /** The next API address gets its turn after this, while the ones before it go on. */
+        private const val API_GAP_MS = 300L
+        /** The split-hello attempts, and then the plain ones, get this long each to get through. */
+        private const val PASS_BUDGET_MS = 16_000L
+        private const val DNS_WAIT_MS = 2_500L
         private const val MOBILE_DATA_WAIT_MS = 10_000
 
         /**
@@ -618,12 +714,20 @@ class WarpEngineImpl private constructor(context: Context) : WarpEngine {
             "172.66.0.1", "162.159.140.1",
         )
 
-        private const val POLL_MS = 500L
+        private const val POLL_FAST_MS = 25L
+        private const val POLL_MS = 150L
+        /** How long [answers] waits: a slow link's round trip, with room for two lost packets. */
+        private const val ANSWER_WAIT_MS = 4_000
+        /** [heal] stays on an endpoint that answered the ping for this long: three of WireGuard's handshakes. */
+        private const val HEAL_WAIT_MS = 16_000L
+        private const val HEAL_TRIES = 2
         /** Per-candidate wait in [findEndpoint]: an open endpoint answers in < 1 s; 8 s covers a retried initiation (every 5 s). */
         private const val SEARCH_TRY_SEC = Defaults.SEARCH_TRY_SEC
         /** Endpoints that answered the ping, tried by tunnel before falling back to the slow search. */
         private const val MAX_PROBED_TRIES = 4
         private const val SETTLE_WINDOW_MS = 5_000L
+        /** This long after a DOWN, with its VPN network gone, the old service has closed too. */
+        private const val SETTLED_MS = 1_500L
 
         private const val CANCELLED = "Stopped."
         private const val NO_HANDSHAKE = "No WireGuard handshake"

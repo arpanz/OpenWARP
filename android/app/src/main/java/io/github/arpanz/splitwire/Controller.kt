@@ -2,6 +2,7 @@ package io.github.arpanz.splitwire
 
 import android.content.Context
 import android.net.VpnService
+import android.os.SystemClock
 import android.util.Log
 import io.github.arpanz.splitwire.check.parseHosts
 import io.github.arpanz.splitwire.check.probeAll
@@ -10,6 +11,7 @@ import io.github.arpanz.splitwire.update.Updates
 import io.github.arpanz.splitwire.warp.NetPathInfo
 import io.github.arpanz.splitwire.warp.PathKind
 import io.github.arpanz.splitwire.warp.RegisterResult
+import io.github.arpanz.splitwire.warp.Stall
 import io.github.arpanz.splitwire.warp.UpError
 import io.github.arpanz.splitwire.warp.WarpEngine
 import kotlinx.coroutines.CoroutineScope
@@ -122,6 +124,8 @@ internal class Controller(private val context: Context) : SplitwireApi {
     private val updateRunning = AtomicBoolean(false)
     /** Last network-path line logged, to log only changes. */
     private var lastPathLog: String? = null
+    /** Whether the running tunnel has gone silent. Only [warpLoop] uses it. */
+    @Volatile private var stall = Stall()
 
     /** Bumped whenever earlier check results stop applying (new session, new sites). */
     private val session = AtomicInteger()
@@ -133,7 +137,10 @@ internal class Controller(private val context: Context) : SplitwireApi {
         // Nothing of ours survives the process, so a stored "on" is stale: without this, an
         // excluded-apps change would turn WARP on unasked. App launch doesn't auto-start.
         prefs.wantOn = false
-        enqueue { refreshWarp() }
+        enqueue {
+            refreshWarp()
+            warpEngine?.warm()
+        }
     }
 
     // region Intents (any thread; never block)
@@ -225,30 +232,7 @@ internal class Controller(private val context: Context) : SplitwireApi {
             }
             if (warpExcluded != null) { w.down(); warpExcluded = null }
             publish(Phase.Starting)
-            val excluded = prefs.excludedApps
-            searching = true
-            val ep = try {
-                w.findEndpoint(excluded, 16) { step -> setWarp { it.copy(activity = step) } }
-            } finally {
-                searching = false
-            }
-            refreshWarp()
-            if (!prefs.wantOn) { // turned off during the search; the queued reconcile finishes it
-                if (ep != null) warpExcluded = excluded
-                return@enqueue setWarp { it.copy(activity = null) }
-            }
-            Log.i(TAG, if (ep != null) "WARP endpoint found: $ep" else "no WARP endpoint got through")
-            // Shown once: in the hero card (Phase.Failed), not also in the WARP card.
-            setWarp { it.copy(activity = null) }
-            if (ep != null) { warpExcluded = excluded; publishOn() }
-            else {
-                // An error that stopped the search early (consent gone, another VPN) says more than "all blocked".
-                val early = w.lastSearchError()
-                when {
-                    early == null -> publish(Phase.Failed(WarpIssue.AllBlocked))
-                    else -> failStart(early)
-                }
-            }
+            search(w)
         }
     }
 
@@ -356,6 +340,57 @@ internal class Controller(private val context: Context) : SplitwireApi {
     // endregion
     // region Jobs (under [work])
 
+    /** Looks for an endpoint that works here and leaves WARP on through it, or says why not. */
+    private fun search(w: WarpEngine) {
+        if (!prefs.wantOn) return setWarp { it.copy(activity = null) }
+        noNetwork(w)?.let { why ->
+            setWarp { it.copy(activity = null) }
+            return publish(Phase.Failed(WarpIssue.NoRoute(why), why))
+        }
+        val excluded = prefs.excludedApps
+        searching = true
+        val ep = try {
+            w.findEndpoint(excluded) { step -> setWarp { it.copy(activity = step) } }
+        } finally {
+            searching = false
+        }
+        refreshWarp()
+        // Shown once: in the hero card (Phase.Failed), not also in the WARP card.
+        setWarp { it.copy(activity = null) }
+        if (!prefs.wantOn) { // turned off during the search; the queued reconcile finishes it
+            if (ep != null) warpExcluded = excluded
+            return
+        }
+        Log.i(TAG, if (ep != null) "WARP endpoint found: $ep" else "no WARP endpoint got through")
+        if (ep != null) {
+            warpExcluded = excluded
+            return publishOn()
+        }
+        // An error that stopped the search early (consent gone, another VPN) says more than "all blocked".
+        val early = w.lastSearchError() ?: return publish(Phase.Failed(WarpIssue.AllBlocked))
+        failStart(early)
+    }
+
+    /** Why no address can answer (the phone has no network now), null if one could: said at once instead of trying them all. */
+    private fun noNetwork(w: WarpEngine): String? {
+        val path = w.networkPath(w.savedEndpoint() ?: Defaults.WARP_ENDPOINTS.first()) ?: return null
+        return if (path.kind == PathKind.NONE) path.error ?: "no route" else null
+    }
+
+    /**
+     * WARP is on but nothing comes back through it (the network changed, or began to block its
+     * address): move it to an address that answers. Until one does, it stays on as it is.
+     */
+    private fun heal(w: WarpEngine) {
+        if (!prefs.wantOn || warpExcluded == null || !w.isUp()) return
+        searching = true
+        val healed = try { w.heal() } finally { searching = false }
+        if (!healed) return Unit.also { Log.i(TAG, "WARP is silent, and no address answers on this network now") }
+        refreshWarp()
+        Log.i(TAG, "WARP moved to ${w.savedEndpoint()}")
+        if (prefs.wantOn) publish(Phase.On) // new checks at once
+    }
+
     /**
      * Brings WARP up through [endpoint] (null: the saved one). If that fails and [previous]
      * differs, goes back to [previous] and says what happened in the WARP card.
@@ -374,10 +409,13 @@ internal class Controller(private val context: Context) : SplitwireApi {
             val again = tryUp(w, previous)
                 ?: return if (picked) setWarp { it.copy(issue = WarpIssue.PickBlocked(wentBack = true), issueDetail = error.detail) } else Unit
             Log.w(TAG, "WARP back via $previous failed too: ${again.detail}")
-            if (!picked || again.kind != UpError.Kind.NO_REPLY) return failStart(again)
+            if (!picked && again.kind == UpError.Kind.NO_REPLY) return search(w)
+            if (again.kind != UpError.Kind.NO_REPLY) return failStart(again)
             if (!prefs.wantOn) return publish(Phase.Off)
             return publish(Phase.Failed(WarpIssue.PickBlocked(wentBack = false), "${error.detail}\n${again.detail}"))
         }
+        // Not the user's own pick (that is what the test's reconnect does): look further.
+        if (!picked && error.kind == UpError.Kind.NO_REPLY) return search(w)
         failStart(error)
     }
 
@@ -392,11 +430,11 @@ internal class Controller(private val context: Context) : SplitwireApi {
     private fun loadIssue() = WarpIssue.Internal(warpLoadError ?: "WARP is not available.")
 
     /** One start through [endpoint]: On and null, or the error (phase left at Starting). */
-    private fun tryUp(w: WarpEngine, endpoint: String?): UpError? {
+    private fun tryUp(w: WarpEngine, endpoint: String?, waitSec: Int = Defaults.SEARCH_TRY_SEC): UpError? {
         publish(Phase.Starting)
         val excluded = prefs.excludedApps
-        searching = true
-        val error = try { w.up(endpoint, excluded) } finally { searching = false }
+        searching = true // so "Stop" (setOn(false)) cuts the wait short
+        val error = try { w.up(endpoint, excluded, waitSec) } finally { searching = false }
         refreshWarp()
         if (error == null) {
             Log.i(TAG, "WARP up on ${w.savedEndpoint()}")
@@ -453,18 +491,13 @@ internal class Controller(private val context: Context) : SplitwireApi {
             pendingEndpoint = null
             return connectTo(w, picked, previous = w.savedEndpoint(), picked = true)
         }
-        val excluded = prefs.excludedApps
-        // Marked as searching so "Stop" (setOn(false)) cuts the 12 s wait short.
-        searching = true
-        val error = try { w.up(w.savedEndpoint(), excluded) } finally { searching = false }
-        refreshWarp()
-        if (error != null) {
-            Log.e(TAG, "WARP failed: ${error.detail}")
-            return failStart(error)
-        }
-        Log.i(TAG, "WARP up on ${w.savedEndpoint()}")
-        warpExcluded = excluded
-        publishOn()
+        noNetwork(w)?.let { return publish(Phase.Failed(WarpIssue.NoRoute(it), it)) }
+        // The address that worked last time, for a moment. On another network it may be blocked,
+        // and the first time there is none: then the search finds the fastest one that answers.
+        val saved = w.savedEndpoint() ?: return search(w)
+        val error = tryUp(w, saved, Defaults.START_WAIT_SEC) ?: return
+        Log.w(TAG, "WARP failed: ${error.detail}")
+        if (error.kind == UpError.Kind.NO_REPLY) search(w) else failStart(error)
     }
 
     /** WarpEngine, created on first use; null (with [warpLoadError]) if it can't be. */
@@ -511,6 +544,7 @@ internal class Controller(private val context: Context) : SplitwireApi {
      */
     private fun publishOn() {
         if (_state.value.phase != Phase.On) {
+            stall = Stall()
             session.incrementAndGet()
             _state.update { it.copy(results = emptyList(), warp = it.warp.copy(issue = null, issueDetail = null)) }
         }
@@ -549,9 +583,22 @@ internal class Controller(private val context: Context) : SplitwireApi {
                         pathError = path?.error,
                     )
                 }
+                if (w != null) watch(w, path)
                 delay(5_000)
             }
         }
+    }
+
+    /** Heals WARP if it has gone silent: asked through the tunnel itself first, so an idle one is left alone. */
+    private fun watch(w: WarpEngine, path: NetPathInfo?) {
+        val (rx, tx) = w.traffic() ?: return
+        val network = path?.takeIf { it.error == null && it.kind != PathKind.NONE }?.let { it.iface ?: it.kind.name }
+        if (!stall.suspect(rx, tx, network, SystemClock.elapsedRealtime())) return
+        if (w.answers()) return stall.answered(SystemClock.elapsedRealtime())
+        if (searching || !w.isUp()) return
+        Log.i(TAG, "WARP is silent on $network; looking for an address that answers")
+        stall.tried(SystemClock.elapsedRealtime())
+        enqueue { heal(w) }
     }
 
     private fun viaOf(kind: PathKind): Via? = when (kind) {

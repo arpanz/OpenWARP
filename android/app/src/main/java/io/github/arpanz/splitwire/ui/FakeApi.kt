@@ -76,7 +76,7 @@ class FakeApi(preset: String) : SplitwireApi {
             delay(1500)
             val candidates = Defaults.WARP_ENDPOINTS.take(4)
             for (i in candidates.indices) {
-                _state.update { it.copy(warp = it.warp.copy(activity = WarpActivity.Trying(i + 1, 20))) }
+                _state.update { it.copy(warp = it.warp.copy(activity = WarpActivity.Trying(i + 1, candidates.size))) }
                 delay(1200)
             }
             _state.update { it.copy(warp = it.warp.copy(activity = null, endpoint = candidates.last())) }
@@ -164,7 +164,7 @@ class FakeApi(preset: String) : SplitwireApi {
                 "mobile-setup-failed" -> setupFailed(WarpIssue.MobileSetupFailed, "timed out: connect timed out")
                 "setup-other" -> setupFailed(WarpIssue.Internal("IllegalStateException: boom"), "IllegalStateException: boom")
                 "starting" -> ready.copy(phase = Phase.Starting, busy = true)
-                "searching" -> ready.copy(phase = Phase.Starting, busy = true, warp = registeredWarp.copy(activity = WarpActivity.Trying(5, 20)))
+                "searching" -> ready.copy(phase = Phase.Starting, busy = true, warp = registeredWarp.copy(activity = WarpActivity.Trying(2, 8)))
                 "testing" -> ready.copy(warp = registeredWarp.copy(activity = WarpActivity.Testing(Defaults.PROBE_ENDPOINTS.size)))
                 "all-blocked" -> ready.copy(phase = Phase.Failed(WarpIssue.AllBlocked))
                 "none-answered" -> ready.copy(warp = registeredWarp.copy(issue = WarpIssue.NoneAnswered,
@@ -177,7 +177,7 @@ class FakeApi(preset: String) : SplitwireApi {
                 "keep-open" -> ready.copy(phase = Phase.Failed(WarpIssue.KeepOpen,
                     "Android didn't start WARP's VPN service: BackgroundServiceStartNotAllowedException"))
                 "pick-blocked" -> ready.copy(phase = Phase.On, lastCheck = now - 12_000, results = allOpen,
-                    warp = onWarp.copy(issue = WarpIssue.PickBlocked(wentBack = true), issueDetail = "No WireGuard handshake with 162.159.204.1:1701 in 12 s"))
+                    warp = onWarp.copy(issue = WarpIssue.PickBlocked(wentBack = true), issueDetail = "No WireGuard handshake with 162.159.204.1:1701 in 8 s"))
                 "internal" -> ready.copy(phase = Phase.Failed(WarpIssue.Internal("WireGuard failed to start (code -1)."), "WireGuard failed to start (code -1)."))
                 "on" -> ready.copy(phase = Phase.On, lastCheck = now - 12_000, warp = registeredWarp.copy(handshakeAgeSec = 14, via = Via.WIFI),
                     results = Defaults.SITES.map { SiteResult(it, Verdict.PASS, "HTTP 200") })
@@ -187,7 +187,7 @@ class FakeApi(preset: String) : SplitwireApi {
                     results = Defaults.SITES.map { SiteResult(it, Verdict.PASS, "HTTP 200") })
                 "on-mixed" -> ready.copy(phase = Phase.On, lastCheck = now - 40_000, warp = registeredWarp.copy(handshakeAgeSec = 14),
                     results = mixedResults(Defaults.SITES))
-                "failed" -> ready.copy(phase = Phase.Failed(WarpIssue.AddressBlocked, "No WireGuard handshake with 188.114.97.1:854 in 12 s (blocked by address?)"))
+                "failed" -> ready.copy(phase = Phase.Failed(WarpIssue.AddressBlocked, "No WireGuard handshake with 188.114.97.1:854 in 4 s (blocked by address?)"))
                 "permission" -> ready.copy(phase = Phase.NeedsPermission)
                 else -> ready
             }

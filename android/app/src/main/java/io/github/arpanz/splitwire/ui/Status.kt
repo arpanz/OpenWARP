@@ -192,10 +192,8 @@ fun UiState.startingText(res: Resources): String = when (val a = warp.activity) 
     is WarpActivity.Trying -> res.getString(R.string.search_trying, a.i, a.n, timeLeftText(res, a))
     is WarpActivity.Testing -> res.getString(R.string.warp_testing, a.count)
     WarpActivity.Looking -> res.getString(R.string.search_looking)
-    WarpActivity.TryingPicked -> res.getString(R.string.sub_start_picked, Defaults.START_WAIT_SEC)
-    else -> res.getString(
-        if (warp.endpoint != null) R.string.sub_start_saved else R.string.sub_start_first, Defaults.START_WAIT_SEC,
-    )
+    WarpActivity.TryingPicked -> res.getString(R.string.sub_start_picked, Defaults.SEARCH_TRY_SEC)
+    else -> res.getString(if (warp.endpoint != null) R.string.sub_start_saved else R.string.search_looking)
 }
 
 fun timeLeftText(res: Resources, t: WarpActivity.Trying): String {

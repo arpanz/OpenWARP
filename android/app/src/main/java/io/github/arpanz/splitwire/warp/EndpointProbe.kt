@@ -1,6 +1,5 @@
 package io.github.arpanz.splitwire.warp
 
-import android.os.SystemClock
 import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -9,6 +8,7 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** One endpoint's result: [rttMs] is the fastest answer, null if it never answered. */
 data class ProbeResult(val endpoint: String, val rttMs: Int?, val sent: Int, val answered: Int)
@@ -16,8 +16,8 @@ data class ProbeResult(val endpoint: String, val rttMs: Int?, val sent: Int, val
 /**
  * "Pings" WARP endpoints with real WireGuard handshake initiations ([WgHandshake]) and times
  * Cloudflare's answers: an endpoint that answers is open on this network, and the time is its
- * round trip. Run it only while Splitwire's tunnel is down: the initiations use the device's
- * key, and a live session on that key could be disturbed by them.
+ * round trip. Run it only while Splitwire's tunnel is down, or up but dead: the initiations use
+ * the device's key, and a live session on that key could be disturbed by them.
  *
  * Kept gentle on purpose (the network's public address may be shared): one initiation per
  * endpoint every [GAP_MS], a single retry for the silent ones, two extra pings for the fastest.
@@ -26,6 +26,8 @@ class EndpointProbe(
     private val privateKey: ByteArray,
     private val peerPublicKey: ByteArray,
     private val reserved: ByteArray?,
+    /** Keeps the socket out of the VPN; false if Android refused. */
+    private val protect: (DatagramSocket) -> Boolean = WarpRelay::protect,
 ) {
     private val ownPublicKey = WgHandshake.publicKey(privateKey)
     private val random = SecureRandom()
@@ -36,8 +38,12 @@ class EndpointProbe(
     /**
      * Probes [endpoints] ("ip:port"; IPv6 as "[ip]:port") and returns one result per endpoint,
      * in the same order. [stop] is checked between sends. Never throws.
+     *
+     * [quick]: to connect, not to compare: ends [GRACE_MS] after the first answer (an answer sent
+     * for later that comes in meanwhile still counts). [insideVpn]: the VPN is up, so give up
+     * (nothing sent) if Android won't let the socket around it.
      */
-    fun run(endpoints: List<String>, stop: () -> Boolean = { false }): List<ProbeResult> {
+    fun run(endpoints: List<String>, quick: Boolean = false, insideVpn: Boolean = false, stop: () -> Boolean = { false }): List<ProbeResult> {
         val targets = endpoints.map { parse(it) }
         val tallies = endpoints.map { Tally() }
         val pending = ConcurrentHashMap<Int, Sent>()
@@ -50,7 +56,15 @@ class EndpointProbe(
             return endpoints.map { ProbeResult(it, null, 0, 0) }
         }
         // Outside the VPN if one is up anyway (it shouldn't be); false without a VPN is fine.
-        runCatching { WarpRelay.protect(socket) }
+        val outside = runCatching { protect(socket) }.getOrDefault(false)
+        if (insideVpn && !outside) {
+            Log.w(TAG, "probe: can't leave the VPN")
+            socket.close()
+            return endpoints.map { ProbeResult(it, null, 0, 0) }
+        }
+        /** System.nanoTime() of the first answer, 0 before it. */
+        val firstAnswer = AtomicLong(0)
+        fun enough() = quick && firstAnswer.get().let { it != 0L && System.nanoTime() - it >= GRACE_MS * 1_000_000 }
 
         val receiver = Thread({
             val buf = ByteArray(256)
@@ -71,6 +85,7 @@ class EndpointProbe(
                     val t = tallies[sent.endpoint]
                     t.answered++
                     t.bestNanos = minOf(t.bestNanos, now - sent.atNanos)
+                    firstAnswer.compareAndSet(0L, now)
                 } catch (_: SocketTimeoutException) {
                 } catch (e: Exception) {
                     if (!socket.isClosed) Log.d(TAG, "probe: receive: $e")
@@ -99,21 +114,23 @@ class EndpointProbe(
         fun round(which: List<Int>, waitMs: Long) {
             val before = which.associateWith { tallies[it].answered }
             for (i in which) {
-                if (stop()) return
+                if (stop() || enough()) return
                 send(i)
                 Thread.sleep(GAP_MS)
             }
-            val until = SystemClock.elapsedRealtime() + waitMs
-            while (SystemClock.elapsedRealtime() < until && !stop()) {
+            val until = System.nanoTime() + waitMs * 1_000_000
+            while (System.nanoTime() < until && !stop() && !enough()) {
                 if (which.all { tallies[it].answered > before.getValue(it) }) break
-                Thread.sleep(50)
+                Thread.sleep(20)
             }
         }
 
         try {
             val all = endpoints.indices.filter { targets[it] != null }
             round(all, WAIT_MS)
+            if (quick && firstAnswer.get() != 0L) return results(endpoints, tallies)
             round(all.filter { tallies[it].answered == 0 }, WAIT_MS)
+            if (quick) return results(endpoints, tallies)
             // A couple more pings for the fastest, so one lucky or unlucky packet doesn't decide.
             val best = all.filter { tallies[it].answered > 0 }.sortedBy { tallies[it].bestNanos }.take(MAX_REPINGED)
             repeat(2) { if (best.isNotEmpty()) round(best, REPING_WAIT_MS) }
@@ -124,18 +141,23 @@ class EndpointProbe(
             receiver.interrupt()
         }
 
-        return endpoints.mapIndexed { i, e ->
+        return results(endpoints, tallies)
+    }
+
+    private fun results(endpoints: List<String>, tallies: List<Tally>): List<ProbeResult> =
+        endpoints.mapIndexed { i, e ->
             val t = tallies[i]
             val rtt = if (t.answered > 0) ((t.bestNanos + 500_000) / 1_000_000).toInt().coerceAtLeast(1) else null
             ProbeResult(e, rtt, t.sent, t.answered)
         }.also { results ->
-            Log.i(TAG, "probe: " + results.joinToString(" ") { "${it.endpoint}=${it.rttMs ?: "-"}" })
+            Log.i(TAG, "probe: " + results.filter { it.sent > 0 }.joinToString(" ") { "${it.endpoint}=${it.rttMs ?: "-"}" })
         }
-    }
 
     companion object {
         private const val TAG = "Splitwire/WARP"
         private const val GAP_MS = 40L
+        /** How long a quick probe goes on after the first answer: a faster endpoint may be just behind it. */
+        private const val GRACE_MS = 200L
         private const val WAIT_MS = 1_200L
         private const val REPING_WAIT_MS = 600L
         private const val MAX_REPINGED = 12

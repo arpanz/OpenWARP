@@ -33,6 +33,8 @@ android {
         compose = true
         buildConfig = true
     }
+    // The code under test logs; on the JVM, android.util.Log then does nothing.
+    testOptions { unitTests.isReturnDefaultValues = true }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }

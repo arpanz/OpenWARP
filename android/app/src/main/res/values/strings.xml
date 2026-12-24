@@ -21,8 +21,7 @@
     <string name="sub_warp_on">Blocked sites and apps should work now.</string>
     <string name="sub_warp_setup">Tap Agree and turn on below. You only do this once.</string>
     <string name="sub_warp_no_reply_yet">Waiting for Cloudflare to reply…</string>
-    <string name="sub_start_saved">Trying the saved address. This takes up to %1$d seconds.</string>
-    <string name="sub_start_first">Trying WARP\'s first address. This takes up to %1$d seconds.</string>
+    <string name="sub_start_saved">Connecting through the address that worked last time…</string>
     <string name="sub_start_picked">Trying the address you picked. This takes up to %1$d seconds.</string>
     <string name="search_looking">Looking for an address that works…</string>
     <string name="search_trying">Trying other addresses: %1$d of %2$d. %3$s</string>
@@ -67,13 +66,13 @@
     <string name="issue_setup_other_title">WARP\'s setup didn\'t finish</string>
     <string name="issue_setup_other_body">Try again in a moment.</string>
     <string name="issue_address_blocked_title">This network blocks WARP\'s address</string>
-    <string name="issue_address_blocked_body">Splitwire can try other addresses. This takes up to about 3 minutes. Keep Splitwire open while it tries.</string>
+    <string name="issue_address_blocked_body">Splitwire can try other addresses. This takes up to about a minute. Keep Splitwire open while it tries.</string>
     <string name="issue_none_answered_title">No address answered</string>
-    <string name="issue_none_answered_body">This network may block WARP. Splitwire can try addresses one by one. This takes up to about 3 minutes. Keep Splitwire open while it tries. Or use mobile data.</string>
+    <string name="issue_none_answered_body">This network may block WARP. Splitwire can try more addresses. This takes up to about a minute. Keep Splitwire open while it tries. Or use mobile data.</string>
     <string name="issue_all_blocked_title">WARP couldn\'t get through on this network</string>
     <string name="issue_all_blocked_body">Splitwire tried the usual addresses and none got through. Try again later, or use mobile data or another Wi-Fi.</string>
     <string name="issue_no_replies_title">WARP isn\'t getting replies</string>
-    <string name="issue_no_replies_body">Cloudflare hasn\'t replied for 3 minutes. This network may be blocking WARP now.</string>
+    <string name="issue_no_replies_body">Cloudflare hasn\'t replied for 3 minutes. This network may be blocking WARP now. Splitwire keeps looking for an address that answers.</string>
     <string name="issue_no_route_title">WARP can\'t reach the internet on this network right now</string>
     <string name="issue_no_route_body">Wait a moment, or switch between Wi-Fi and mobile data.</string>
     <string name="issue_other_vpn_title">Another VPN app is in the way</string>

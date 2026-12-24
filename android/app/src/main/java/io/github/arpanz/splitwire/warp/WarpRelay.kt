@@ -26,8 +26,21 @@ import java.nio.channels.DatagramChannel
  */
 class WarpRelay(
     private val reserved: ByteArray,
-    private val target: InetSocketAddress,
+    target: InetSocketAddress,
+    /** Keeps the outbound socket out of the VPN; false if Android refused. */
+    private val protect: (DatagramSocket) -> Boolean = Companion::protect,
 ) : Closeable {
+    /**
+     * WARP's address. It can be changed while the tunnel is up: WireGuard only knows the relay, and
+     * all of WARP's servers have the same key, so WireGuard's next handshake simply goes there.
+     * Android keeps the VPN as it is: no gap, and no service to start from the background.
+     */
+    @Volatile var target: InetSocketAddress = target
+        set(value) {
+            field = value
+            Log.i(TAG, "relay: now to $value")
+        }
+
     private val local = DatagramChannel.open().bind(InetSocketAddress(LOOPBACK, 0)).withBuffers()
     private val remote = DatagramChannel.open().bind(null).withBuffers()
     @Volatile private var wgPort = 0
